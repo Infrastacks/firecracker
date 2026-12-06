@@ -4,11 +4,13 @@
 
 import dataclasses
 import filecmp
+import hashlib
 import logging
 import os
 import platform
 import re
 import shutil
+import textwrap
 import time
 import uuid
 from pathlib import Path
@@ -19,8 +21,12 @@ import host_tools.cargo_build as host
 import host_tools.drive as drive_tools
 import host_tools.network as net_tools
 from framework import utils
+from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel, pin_rootfs_mode
+from framework.microvm import SnapshotType
 from framework.properties import global_props
 from framework.utils import check_filesystem, check_output
+from framework.utils_cpu_templates import ALL_CPU_TEMPLATES, pin_cpu_template
+from framework.utils_hugepages import HugePagesConfig
 from framework.utils_vsock import (
     ECHO_SERVER_PORT,
     VSOCK_UDS_PATH,
@@ -31,6 +37,10 @@ from framework.utils_vsock import (
     make_host_port_path,
     start_guest_echo_server,
 )
+from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
+
+# KVM-only: snapshotting is not available on enclave VMs.
+pytestmark = pin_vm_backend(VM_BACKEND_KVM)
 
 # Kernel emits this message when it resumes from a snapshot with VMGenID device
 # present
@@ -56,21 +66,29 @@ def _get_guest_drive_size(ssh_connection, guest_dev_name="/dev/vdb"):
     return lines[1].strip()
 
 
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
 @pytest.mark.parametrize("resume_at_restore", [True, False])
-def test_resume(uvm_nano, microvm_factory, resume_at_restore):
+@pytest.mark.parametrize(
+    "huge_pages",
+    [HugePagesConfig.NONE, HugePagesConfig.TRANSPARENT],
+    indirect=True,
+)
+def test_resume(uvm_configured, microvm_factory, resume_at_restore, huge_pages):
     """Tests snapshot is resumable at or after restoration.
 
     Check that a restored microVM is resumable by either
     a. PUT /snapshot/load with `resume_vm=False`, then calling PATCH /vm resume=True
     b. PUT /snapshot/load with `resume_vm=True`
     """
-    vm = uvm_nano
+    vm = uvm_configured
+    assert vm.huge_pages == huge_pages
     vm.add_net_iface()
     vm.start()
     snapshot = vm.snapshot_full()
     restored_vm = microvm_factory.build()
     restored_vm.spawn()
     restored_vm.restore_from_snapshot(snapshot, resume=resume_at_restore)
+    assert restored_vm.api.machine_config.get().json()["huge_pages"] == huge_pages
     if not resume_at_restore:
         assert restored_vm.state == "Paused"
         restored_vm.resume()
@@ -78,7 +96,94 @@ def test_resume(uvm_nano, microvm_factory, resume_at_restore):
     restored_vm.ssh.check_output("true")
 
 
-def test_snapshot_current_version(uvm_nano):
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pytest.mark.parametrize(
+    ("huge_pages", "restore_huge_pages"),
+    [
+        (HugePagesConfig.NONE, HugePagesConfig.TRANSPARENT),
+        (HugePagesConfig.TRANSPARENT, HugePagesConfig.NONE),
+    ],
+    indirect=["huge_pages"],
+)
+def test_snapshot_huge_pages_override(
+    uvm_configured, microvm_factory, huge_pages, restore_huge_pages
+):
+    """Restore a snapshot with a different host page configuration."""
+    vm = uvm_configured
+    assert vm.huge_pages == huge_pages
+    vm.add_net_iface()
+    vm.start()
+    snapshot = vm.snapshot_full()
+    vm.kill()
+
+    restored_vm = microvm_factory.build()
+    restored_vm.spawn()
+    restored_vm.restore_from_snapshot(
+        snapshot,
+        resume=True,
+        huge_pages=restore_huge_pages,
+    )
+
+    assert (
+        restored_vm.api.machine_config.get().json()["huge_pages"] == restore_huge_pages
+    )
+    restored_vm.ssh.check_output("true")
+
+
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_sync_snapshot_files(uvm_configured, microvm_factory):
+    """Tests that the `sync_snapshot_files` option does not change the snapshot contents.
+
+    `sync_snapshot_files` only controls durability (whether the snapshot files
+    are fsync'd before the request returns), not the bytes that get written. To
+    verify this, take three full snapshots of the same paused guest state, one
+    for each of `sync_snapshot_files` omitted (API default), `True` and `False`,
+    and assert the resulting guest memory files are byte-identical. Finally,
+    confirm all three are restorable.
+    """
+    vm = uvm_configured
+    vm.add_net_iface()
+    vm.start()
+
+    snapshots = {}
+    for label, sync_snapshot_files in [
+        ("default", None),
+        ("sync", True),
+        ("nosync", False),
+    ]:
+        snap = vm.make_snapshot(
+            SnapshotType.FULL,
+            mem_path=f"mem_{label}",
+            vmstate_path=f"vmstate_{label}",
+            sync_snapshot_files=sync_snapshot_files,
+        )
+        assert snap.vmstate.exists() and snap.vmstate.stat().st_size > 0
+        assert snap.mem.exists() and snap.mem.stat().st_size > 0
+        snapshots[label] = snap
+
+    # The guest memory files must be byte-identical across all three.
+    # Note: The vmstate file is not, because it captures live values that
+    # legitimately advance in wall-clock time between the consecutive saves.
+    ref = snapshots["default"]
+    for label in ("sync", "nosync"):
+        assert filecmp.cmp(
+            ref.mem, snapshots[label].mem, shallow=False
+        ), f"memory file differs for sync_snapshot_files={label}"
+
+    # And every snapshot must be restorable into a running microVM.
+    for label, snap in snapshots.items():
+        restored_vm = microvm_factory.build()
+        restored_vm.spawn()
+        restored_vm.restore_from_snapshot(snap, resume=True)
+        assert (
+            restored_vm.state == "Running"
+        ), f"restore failed for sync_snapshot_files={label}"
+        restored_vm.ssh.check_output("true")
+        restored_vm.kill()
+
+
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_snapshot_current_version(uvm_configured):
     """Tests taking a snapshot at the version specified in Cargo.toml
 
     Check that it is possible to take a snapshot at the version of the upcoming
@@ -87,13 +192,13 @@ def test_snapshot_current_version(uvm_nano):
     only be able to test once the x.y binary has been uploaded to S3, at which
     point it is too late, see also the 1.3 release).
     """
-    vm = uvm_nano
+    vm = uvm_configured
     vm.start()
 
     snapshot = vm.snapshot_full()
 
     # Fetch Firecracker binary for the latest version
-    fc_binary = uvm_nano.fc_binary_path
+    fc_binary = uvm_configured.fc_binary_path
     # Get supported snapshot version from Firecracker binary
     snapshot_version = (
         check_output(f"{fc_binary} --snapshot-version").stdout.strip().splitlines()[0]
@@ -111,15 +216,16 @@ def test_snapshot_current_version(uvm_nano):
 # - Rootfs: Ubuntu 18.04
 # - Microvm: 2vCPU with 512 MB RAM
 # TODO: Multiple microvm sizes must be tested in the async pipeline.
+@pin_cpu_template(ALL_CPU_TEMPLATES)
 @pytest.mark.parametrize("use_snapshot_editor", [False, True])
 def test_cycled_snapshot_restore(
     bin_vsock_path,
     tmp_path,
-    uvm_plain_any,
+    uvm,
     microvm_factory,
     snapshot_type,
     use_snapshot_editor,
-    cpu_template_any,
+    cpu_template,
 ):
     """
     Run a cycle of VM restoration and VM snapshot creation where new VM is
@@ -131,14 +237,14 @@ def test_cycled_snapshot_restore(
 
     logger = logging.getLogger("snapshot_sequence")
 
-    vm = uvm_plain_any
+    vm = uvm
     vm.spawn()
     vm.basic_config(
         vcpu_count=2,
         mem_size_mib=512,
         track_dirty_pages=snapshot_type.needs_dirty_page_tracking,
     )
-    vm.set_cpu_template(cpu_template_any)
+    vm.set_cpu_template(cpu_template)
     vm.add_net_iface()
     vm.api.vsock.put(vsock_id="vsock0", guest_cid=3, uds_path=VSOCK_UDS_PATH)
     vm.start()
@@ -179,21 +285,27 @@ def test_cycled_snapshot_restore(
         check_filesystem(microvm.ssh, "squashfs", "/dev/vda")
 
 
-def test_patch_drive_snapshot(uvm_nano, microvm_factory):
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_patch_drive_snapshot(uvm_configured, microvm_factory, io_engine):
     """
     Test that a patched drive is correctly used by guests loaded from snapshot.
     """
     logger = logging.getLogger("snapshot_sequence")
 
     # Use a predefined vm instance.
-    basevm = uvm_nano
+    basevm = uvm_configured
     basevm.add_net_iface()
 
     # Add a scratch 128MB RW non-root block device.
     root = Path(basevm.path)
     scratch_path1 = str(root / "scratch1")
     scratch_disk1 = drive_tools.FilesystemFile(scratch_path1, size=128)
-    basevm.add_drive("scratch", scratch_disk1.path)
+    basevm.add_drive(
+        "scratch",
+        scratch_disk1.path,
+        io_engine=io_engine,
+        num_queues=1,
+    )
     basevm.start()
 
     # Update drive to have another backing file, double in size.
@@ -217,11 +329,12 @@ def test_patch_drive_snapshot(uvm_nano, microvm_factory):
     assert guest_drive_size == str(scratch_disk2.size())
 
 
-def test_load_snapshot_failure_handling(uvm_plain):
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_load_snapshot_failure_handling(uvm):
     """
     Test error case of loading empty snapshot files.
     """
-    vm = uvm_plain
+    vm = uvm
     vm.spawn(log_level="Info")
 
     # Create two empty files for snapshot state and snapshot memory
@@ -245,7 +358,7 @@ def test_load_snapshot_failure_handling(uvm_plain):
     vm.mark_killed()
 
 
-def test_cmp_full_and_first_diff_mem(uvm_plain_any):
+def test_cmp_full_and_first_diff_mem(uvm):
     """
     Compare memory of 2 consecutive full and diff snapshots.
 
@@ -256,7 +369,7 @@ def test_cmp_full_and_first_diff_mem(uvm_plain_any):
     """
     logger = logging.getLogger("snapshot_sequence")
 
-    vm = uvm_plain_any
+    vm = uvm
     vm.spawn()
     vm.basic_config(
         vcpu_count=2,
@@ -278,11 +391,12 @@ def test_cmp_full_and_first_diff_mem(uvm_plain_any):
     assert filecmp.cmp(full_snapshot.mem, diff_snapshot.mem, shallow=False)
 
 
-def test_negative_postload_api(uvm_plain, microvm_factory):
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_negative_postload_api(uvm, microvm_factory):
     """
     Test APIs fail after loading from snapshot.
     """
-    basevm = uvm_plain
+    basevm = uvm
     basevm.spawn()
     basevm.basic_config(track_dirty_pages=True)
     basevm.add_net_iface()
@@ -303,11 +417,13 @@ def test_negative_postload_api(uvm_plain, microvm_factory):
         microvm.basic_config()
 
 
-def test_negative_snapshot_permissions(uvm_plain_rw, microvm_factory):
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_rootfs_mode("rw")
+def test_negative_snapshot_permissions(uvm, microvm_factory):
     """
     Test missing permission error scenarios.
     """
-    basevm = uvm_plain_rw
+    basevm = uvm
     basevm.spawn()
     basevm.basic_config()
     basevm.add_net_iface()
@@ -374,20 +490,22 @@ def test_negative_snapshot_permissions(uvm_plain_rw, microvm_factory):
     microvm.mark_killed()
 
 
-def test_negative_snapshot_create(uvm_nano):
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_negative_snapshot_create(uvm_configured):
     """
     Test create snapshot before pause.
     """
-    vm = uvm_nano
+    vm = uvm_configured
     vm.start()
 
-    with pytest.raises(RuntimeError, match="save/restore unavailable while running"):
+    with pytest.raises(RuntimeError, match="snapshot requires a paused microVM"):
         vm.api.snapshot_create.put(
             mem_file_path="memfile", snapshot_path="statefile", snapshot_type="Full"
         )
 
 
-def test_create_large_diff_snapshot(uvm_plain):
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_create_large_diff_snapshot(uvm):
     """
     Create large diff snapshot seccomp regression test.
 
@@ -396,7 +514,7 @@ def test_create_large_diff_snapshot(uvm_plain):
     filter allows it.
     @issue: https://github.com/firecracker-microvm/firecracker/discussions/2811
     """
-    vm = uvm_plain
+    vm = uvm
     vm.spawn()
     vm.basic_config(mem_size_mib=16 * 1024, track_dirty_pages=True)
     vm.start()
@@ -411,13 +529,22 @@ def test_create_large_diff_snapshot(uvm_plain):
     # process would have been taken down.
 
 
+def _sha256sum(path):
+    """Return the SHA-256 of a file, reading it one chunk at a time."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        while chunk := file.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 @pytest.mark.parametrize("mem_size", [256, 4096])
-def test_diff_snapshot_overlay(uvm_plain_any, microvm_factory, mem_size):
+def test_diff_snapshot_overlay(uvm, microvm_factory, mem_size):
     """
     Tests that if we take a diff snapshot and direct firecracker to write it on
     top of an existing snapshot file, it will successfully merge them.
     """
-    basevm = uvm_plain_any
+    basevm = uvm
     basevm.spawn()
     basevm.basic_config(track_dirty_pages=True, mem_size_mib=mem_size)
     basevm.add_net_iface()
@@ -433,23 +560,24 @@ def test_diff_snapshot_overlay(uvm_plain_any, microvm_factory, mem_size):
     # Run some command to dirty some pages
     basevm.ssh.check_output("true")
 
-    # First copy the base snapshot somewhere else, so we can make sure
-    # it will actually get updated
-    first_snapshot_backup = Path(basevm.chroot()) / "mem.old"
-    shutil.copyfile(full_snapshot.mem, first_snapshot_backup)
+    # Remember what the base snapshot looks like, so we can make sure it will
+    # actually get updated. Hash it instead of copying it: a copy takes as much
+    # of the chroot's tmpfs as the guest has memory, and on host kernels older
+    # than 5.18, copying a sparse file out of a tmpfs also allocates its holes.
+    first_snapshot_digest = _sha256sum(full_snapshot.mem)
 
     # One Microvm object will always write its snapshot files to the same location
     merged_snapshot = basevm.snapshot_diff()
     assert full_snapshot.mem == merged_snapshot.mem
 
-    assert not filecmp.cmp(merged_snapshot.mem, first_snapshot_backup, shallow=False)
+    assert _sha256sum(merged_snapshot.mem) != first_snapshot_digest
 
     _ = microvm_factory.build_from_snapshot(merged_snapshot)
 
     # Check that the restored VM works
 
 
-def test_snapshot_overwrite_self(uvm_plain_any, microvm_factory):
+def test_snapshot_overwrite_self(uvm, microvm_factory):
     """Tests that if we try to take a snapshot that would overwrite the
     very file from which the current VM is stored, nothing happens.
 
@@ -457,7 +585,7 @@ def test_snapshot_overwrite_self(uvm_plain_any, microvm_factory):
     of mmap does not specify what should happen if the file is changed after being
     mmap'd (https://man7.org/linux/man-pages/man2/mmap.2.html). It seems that
     these changes can propagate to the mmap'd memory region."""
-    base_vm = uvm_plain_any
+    base_vm = uvm
     base_vm.spawn()
     base_vm.basic_config()
     base_vm.add_net_iface()
@@ -481,11 +609,69 @@ def test_snapshot_overwrite_self(uvm_plain_any, microvm_factory):
     # restored, with a new snapshot of this vm, does not break the VM
 
 
-def test_vmgenid(uvm_plain, microvm_factory, snapshot_type):
+def test_restore_mem_file_on_block_device(uvm, microvm_factory):
+    """Tests restoring a snapshot whose memory file is a read-only block device.
+
+    `fstat` reports a size of 0 for a block device, so the check that guest
+    memory fits in the memory file must not rely on it."""
+    base_vm = uvm
+    base_vm.spawn()
+    base_vm.basic_config()
+    base_vm.add_net_iface()
+    base_vm.start()
+
+    snapshot = base_vm.snapshot_full()
+    base_vm.kill()
+
+    loop_device = check_output(
+        f"losetup --find --show --read-only {snapshot.mem}"
+    ).stdout.strip()
+    try:
+        vm = microvm_factory.build_from_snapshot(
+            dataclasses.replace(snapshot, mem=Path(loop_device))
+        )
+        vm.ssh.check_output("true")
+        vm.kill()
+    finally:
+        check_output(f"losetup --detach {loop_device}")
+
+
+def test_restore_mem_file_on_too_small_block_device(uvm, microvm_factory):
+    """Tests that a block device smaller than guest memory is rejected.
+
+    Mapping guest memory past the end of the device would SIGBUS the VMM on
+    access, so restore must fail with an error instead."""
+    base_vm = uvm
+    base_vm.spawn()
+    base_vm.basic_config()
+    base_vm.add_net_iface()
+    base_vm.start()
+
+    snapshot = base_vm.snapshot_full()
+    base_vm.kill()
+
+    half = snapshot.mem.stat().st_size // 2
+    loop_device = check_output(
+        f"losetup --find --show --read-only --sizelimit {half} {snapshot.mem}"
+    ).stdout.strip()
+    try:
+        vm = microvm_factory.build()
+        vm.spawn()
+        with pytest.raises(RuntimeError, match="exceeds largest possible file offset"):
+            vm.restore_from_snapshot(
+                dataclasses.replace(snapshot, mem=Path(loop_device)), resume=True
+            )
+        vm.mark_killed()
+    finally:
+        check_output(f"losetup --detach {loop_device}")
+
+
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_vmgenid(uvm, microvm_factory, snapshot_type):
     """
     Test VMGenID device upon snapshot resume
     """
-    base_vm = uvm_plain
+    base_vm = uvm
     base_vm.spawn()
     base_vm.basic_config(track_dirty_pages=True)
     base_vm.add_net_iface()
@@ -511,7 +697,8 @@ def test_vmgenid(uvm_plain, microvm_factory, snapshot_type):
     ),
     reason="This test requires aarch64 and either kernel 6.4+ or Amazon Linux",
 )
-def test_physical_counter_reset_aarch64(uvm_nano):
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_physical_counter_reset_aarch64(uvm_configured):
     """
     Test that the CNTPCT_EL0 register is reset on VM boot.
     We assume the smallest VM will not consume more than
@@ -522,7 +709,7 @@ def test_physical_counter_reset_aarch64(uvm_nano):
     will be a copy of host value. The host value in its turn will be huge because
     it will include host OS boot + CI prep + other CI tests ...
     """
-    vm = uvm_nano
+    vm = uvm_configured
     vm.add_net_iface()
     vm.start()
 
@@ -561,12 +748,13 @@ def test_physical_counter_reset_aarch64(uvm_nano):
         raise RuntimeError("Did not find CNTPCT_EL0 register in snapshot")
 
 
-def test_snapshot_rename_interface(uvm_nano, microvm_factory):
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_snapshot_rename_interface(uvm_configured, microvm_factory):
     """
     Test that we can restore a snapshot and point its interface to a
     different host interface.
     """
-    vm = uvm_nano
+    vm = uvm_configured
     base_iface = vm.add_net_iface()
     vm.start()
     snapshot = vm.snapshot_full()
@@ -587,8 +775,9 @@ def test_snapshot_rename_interface(uvm_nano, microvm_factory):
     )
 
 
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
 def test_snapshot_rename_vsock(
-    uvm_nano,
+    uvm_configured,
     microvm_factory,
 ):
     """
@@ -596,7 +785,7 @@ def test_snapshot_rename_vsock(
     different unix socket.
     """
 
-    vm = uvm_nano
+    vm = uvm_configured
     vm.api.vsock.put(vsock_id="vsock0", guest_cid=3, uds_path="/v.sock1")
     vm.add_net_iface()
     vm.start()
@@ -607,6 +796,69 @@ def test_snapshot_rename_vsock(
     restored_vm.spawn()
 
     restored_vm.restore_from_snapshot(snapshot, vsock_override="/v.sock2", resume=True)
+
+
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_snapshot_override_drives(uvm_configured, microvm_factory):
+    """
+    Test that we can restore a snapshot and point each of its drives to a
+    different backing file.
+    """
+    vm = uvm_configured
+    scratch = Path(vm.path) / "scratch"
+    scratch.write_bytes(bytes(4096))
+    vm.add_drive("scratch", scratch)
+    vm.add_net_iface()
+    vm.start()
+    snapshot = vm.snapshot_full()
+    vm.kill()
+
+    restored_vm = microvm_factory.build()
+    restored_vm.spawn()
+
+    # Back the drives with copies under new names. Only the copy of the scratch
+    # drive holds the marker, so the guest reads it only if each override
+    # applies to the right drive.
+    marker = b"drive_override_marker"
+    rootfs_copy = Path(restored_vm.path) / "rootfs_moved"
+    shutil.copyfile(snapshot.disks["rootfs"], rootfs_copy)
+    scratch_copy = Path(restored_vm.path) / "scratch_moved"
+    scratch_copy.write_bytes(marker.ljust(4096, b"\0"))
+
+    restored_vm.restore_from_snapshot(
+        snapshot,
+        resume=True,
+        drive_overrides={"rootfs": rootfs_copy, "scratch": scratch_copy},
+    )
+
+    # Bypass the guest page cache, which may hold the old contents of the drive.
+    _, stdout, _ = restored_vm.ssh.check_output(
+        f"dd if=/dev/vdb bs=4096 count=1 iflag=direct status=none | head -c {len(marker)}"
+    )
+    assert stdout == marker.decode()
+
+
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_snapshot_override_unknown_drive(uvm_configured, microvm_factory):
+    """
+    Test that restoring a snapshot fails if a drive override targets a drive
+    that the snapshot does not contain.
+    """
+    vm = uvm_configured
+    vm.start()
+    snapshot = vm.snapshot_full()
+    vm.kill()
+
+    restored_vm = microvm_factory.build()
+    restored_vm.spawn()
+
+    # The failed snapshot load causes Firecracker to exit.
+    with pytest.raises(RuntimeError, match="Unknown Block Device"):
+        restored_vm.restore_from_snapshot(
+            snapshot, drive_overrides={"scratch": snapshot.disks["rootfs"]}
+        )
+
+    restored_vm.mark_killed()
 
 
 SLEEP_SECONDS = 30
@@ -632,10 +884,36 @@ def read_guest_clocksource(vm):
     return stdout.strip()
 
 
+def check_guest_monotonic_across_vcpus(vm):
+    """Check clock monotonicity as a task migrates between restored vCPUs."""
+    _, stdout, _ = vm.ssh.check_output(
+        textwrap.dedent("""\
+            python3 - <<'PY'
+            import os
+            import time
+
+            cpus = sorted(os.sched_getaffinity(0))
+            assert len(cpus) == 2, cpus
+            previous = time.monotonic_ns()
+            for _ in range(10_000):
+                for cpu in cpus:
+                    os.sched_setaffinity(0, {cpu})
+                    current = time.monotonic_ns()
+                    assert current >= previous, (cpu, previous, current)
+                    previous = current
+
+            print("20,000 clock samples across vCPU migrations: no regressions")
+            PY
+            """),
+        timeout=30,
+    )
+    print(stdout.strip())
+
+
 @pytest.mark.parametrize("clocksource", CLOCK_SOURCES)
 @pytest.mark.parametrize("clock_realtime", [False, True])
 def test_clocksource_snapshot_restore(
-    uvm_plain_any, microvm_factory, clocksource, clock_realtime
+    uvm, microvm_factory, clocksource, clock_realtime
 ):
     """Measure CLOCK_MONOTONIC before snapshot and after restore to determine
     whether the clocksource jumps forward or resumes from where it left off."""
@@ -650,7 +928,7 @@ def test_clocksource_snapshot_restore(
         f" clocksource={clocksource}"
     )
 
-    vm = uvm_plain_any
+    vm = uvm
     vm.spawn()
     vm.basic_config(vcpu_count=2, mem_size_mib=256, boot_args=boot_args)
     vm.add_net_iface()
@@ -709,3 +987,9 @@ def test_clocksource_snapshot_restore(
     assert (
         jumped == clock_realtime
     ), f"Clock {jumped_str} but clock_realtime was {"not" if clock_realtime else ""} set."
+    if not clock_realtime:
+        assert 0 <= guest_delta < 5.0, f"Unexpected clock delta: {guest_delta:.6f}s"
+
+    if clocksource == "tsc":
+        check_guest_monotonic_across_vcpus(restored_vm)
+        assert read_guest_clocksource(restored_vm) == "tsc"

@@ -11,8 +11,15 @@ import pytest
 from framework import utils
 from framework.defs import SUPPORTED_HOST_KERNELS
 from framework.properties import global_props
+from framework.utils_cpu_templates import CUSTOM_CPU_TEMPLATES, pin_cpu_template
 from framework.utils_cpuid import get_guest_cpuid
+from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 from host_tools import cargo_build
+
+# cpu-template-helper reads the host's /dev/kvm directly and CPU templates are
+# KVM-only. Tests that build no VM consume the pin via usefixtures to gate on
+# KVM availability.
+pytestmark = pin_vm_backend(VM_BACKEND_KVM)
 
 PLATFORM = platform.machine()
 TEST_RESOURCES_DIR = Path("./data/cpu_template_helper")
@@ -205,6 +212,14 @@ MSR_EXCEPTION_LIST = [
     # features are temporarily disabled. Guest OS disables TILEDATA by default
     # using the MSR.
     0x1C4,
+    # MSR_IA32_XSS is R/W MSR for guest OS to enable supervisor state components
+    # in XSAVES/XRSTORS. Guest OS sets bits for supported supervisor states
+    # (e.g., CET) after boot.
+    0xDA0,
+    # MSR_IA32_DEBUGCTL is a R/W MSR the guest OS modifies at runtime. On hosts
+    # that virtualize bus lock detection (6.18+), the guest enables it and sets
+    # DEBUGCTLMSR_BUS_LOCK_DETECT (bit 2), so it differs from the dumped config.
+    0x1D9,
     # IA32_PAT_MSR is R/W MSR for guest OS to control memory page attributes.
     0x277,
     # MSR_IA32_TSC_DEADLINE specifies the time at which a timer interrupt
@@ -268,7 +283,7 @@ def get_guest_msrs(microvm, msr_index_list):
     ),
 )
 def test_cpu_config_dump_vs_actual(
-    uvm_plain_any,
+    uvm,
     cpu_template_helper,
     tmp_path,
 ):
@@ -282,7 +297,7 @@ def test_cpu_config_dump_vs_actual(
     dump_cpu_config = build_cpu_config_dict(cpu_config_path)
 
     # Retrieve actual CPU config from guest
-    microvm = uvm_plain_any
+    microvm = uvm
     microvm.spawn()
     microvm.basic_config(vcpu_count=1)
     microvm.add_net_iface()
@@ -347,6 +362,7 @@ def test_cpu_config_dump_vs_actual(
     global_props.host_linux_version not in SUPPORTED_HOST_KERNELS,
     reason=f"Supported kernels are {SUPPORTED_HOST_KERNELS}",
 )
+@pytest.mark.usefixtures("vm_backend")
 def test_guest_cpu_config_change(results_dir, cpu_template_helper):
     """
     Verify that the guest CPU config has not changed since the baseline
@@ -369,19 +385,22 @@ def test_guest_cpu_config_change(results_dir, cpu_template_helper):
     )
 
 
-def test_json_static_templates(cpu_template_helper, tmp_path, custom_cpu_template):
+@pytest.mark.usefixtures("vm_backend")
+@pin_cpu_template(CUSTOM_CPU_TEMPLATES)
+def test_json_static_templates(cpu_template_helper, tmp_path, cpu_template):
     """
     Verify that JSON static CPU templates are applied as intended.
     """
     custom_cpu_template_path = tmp_path / "template.json"
     Path(custom_cpu_template_path).write_text(
-        json.dumps(custom_cpu_template["template"]), encoding="utf-8"
+        json.dumps(cpu_template["template"]), encoding="utf-8"
     )
 
     # Verify the JSON static CPU template.
     cpu_template_helper.template_verify(custom_cpu_template_path)
 
 
+@pytest.mark.usefixtures("vm_backend")
 def test_consecutive_fingerprint_consistency(cpu_template_helper, tmp_path):
     """
     Verify that two fingerprints obtained consecutively are consistent.

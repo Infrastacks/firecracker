@@ -10,6 +10,483 @@ and this project adheres to
 
 ### Added
 
+- [#6226](https://github.com/firecracker-microvm/firecracker/pull/6226),
+  [#6227](https://github.com/firecracker-microvm/firecracker/pull/6227),
+  [#6228](https://github.com/firecracker-microvm/firecracker/pull/6228),
+  [#6229](https://github.com/firecracker-microvm/firecracker/pull/6229): Added
+  PCIe device hotplug auto-discovery. A manual bus rescan is no longer needed
+  after hot-plugging a device. New configuration options have been added
+  (`pcie_hotplug_ports` and a `force` option for `DELETE`). See the
+  [Device Hotplugging](docs/device-hotplug.md) documentation page for details.
+- [#2046](https://github.com/firecracker-microvm/firecracker/issues/2046): The
+  `SendCtrlAltDel` action is now supported on aarch64. It injects a virtual
+  power-button press through a new PL061 GPIO controller exposed to the guest as
+  a `gpio-keys` power button, enabling external graceful shutdown (aarch64
+  previously rejected the action with a 400). The controller's register state is
+  saved and restored with the microVM, which bumps the snapshot version to
+  `13.0.0`.
+- [#6237](https://github.com/firecracker-microvm/firecracker/pull/6237): Added
+  balloon and virtio-mem memory reclamation for shared memfd-backed guest
+  memory, such as memory shared with vhost-user devices.
+- [#6123](https://github.com/firecracker-microvm/firecracker/pull/6123),
+  [#6128](https://github.com/firecracker-microvm/firecracker/pull/6128),
+  [#6131](https://github.com/firecracker-microvm/firecracker/pull/6131),
+  [#6132](https://github.com/firecracker-microvm/firecracker/pull/6132),
+  [#6197](https://github.com/firecracker-microvm/firecracker/pull/6197),
+  [#6312](https://github.com/firecracker-microvm/firecracker/pull/6312): Added
+  an optional `num_queues` field to the virtio-block drive configuration. When
+  set, the drive exposes that number of queues to the guest and processes each
+  of them on a dedicated host worker thread instead of the VMM thread, enabling
+  virtio-blk multiqueue for values greater than `1`. The queue count cannot
+  exceed the vCPU count. Custom seccomp filters must include the new
+  `blk_worker` thread category. See
+  [block documentation](docs/block.md#threaded-mode-and-multiqueue).
+- [#6402](https://github.com/firecracker-microvm/firecracker/pull/6402): Added
+  `drive_overrides` to the `PUT /snapshot/load` API, which overrides the backing
+  files of block devices when loading a snapshot. See
+  [Overriding host resources](docs/snapshotting/snapshot-support.md#overriding-host-resources)
+  for more information.
+- [#6402](https://github.com/firecracker-microvm/firecracker/pull/6402): Added
+  `pmem_overrides` to the `PUT /snapshot/load` API, which overrides the backing
+  files of pmem devices when loading a snapshot. See
+  [Overriding host resources](docs/snapshotting/snapshot-support.md#overriding-host-resources)
+  for more information.
+- [#6362](https://github.com/firecracker-microvm/firecracker/pull/6362): Added
+  the `SharedMemfd` memory backend (developer preview): guest memory is backed
+  by a single memfd, laid out like a memory snapshot file, which is handed to an
+  external process over a Unix domain socket with the same handshake message a
+  UFFD page fault handler receives. `SharedMemfd` is accepted as `backend_type`
+  in `PUT /snapshot/load`, where the handshake carries the userfaultfd and then
+  the memfd, and in a new `mem_backend` field of `PUT /machine-config` and the
+  configuration file, where guest memory is shared at boot and the handshake
+  carries the memfd alone. See
+  [docs/snapshotting/shared-memfd.md](docs/snapshotting/shared-memfd.md).
+- [#6042](https://github.com/firecracker-microvm/firecracker/pull/6042),
+  [#6068](https://github.com/firecracker-microvm/firecracker/pull/6068),
+  [#6085](https://github.com/firecracker-microvm/firecracker/pull/6085),
+  [#6114](https://github.com/firecracker-microvm/firecracker/pull/6114),
+  [#6183](https://github.com/firecracker-microvm/firecracker/pull/6183),
+  [#6219](https://github.com/firecracker-microvm/firecracker/pull/6219),
+  [#6241](https://github.com/firecracker-microvm/firecracker/pull/6241),
+  [#6252](https://github.com/firecracker-microvm/firecracker/pull/6252),
+  [#6316](https://github.com/firecracker-microvm/firecracker/pull/6316),
+  [#6356](https://github.com/firecracker-microvm/firecracker/pull/6356),
+  [#6474](https://github.com/firecracker-microvm/firecracker/pull/6474),
+  [#6479](https://github.com/firecracker-microvm/firecracker/pull/6479),
+  [#6520](https://github.com/firecracker-microvm/firecracker/pull/6520),
+  [#6537](https://github.com/firecracker-microvm/firecracker/pull/6537): Added
+  support for PCI device passthrough with VFIO. See
+  [Device Passthrough](docs/device-passthrough.md) for details.
+
+### Changed
+
+- [#6228](https://github.com/firecracker-microvm/firecracker/pull/6228): Device
+  hotplug now requires `pcie_hotplug_ports` to be set in the machine
+  configuration, and only devices behind a PCIe root port can be hot-unplugged.
+- [#6357](https://github.com/firecracker-microvm/firecracker/pull/6357):
+  `PUT`/`PATCH /machine-config` now rejects a `mem_size_mib` larger than the
+  architecture can address (1022 GiB on aarch64, `usize::MAX` minus the MMIO
+  gaps on x86_64) instead of silently clamping it and failing later with an
+  out-of-memory error at boot.
+- [#2046](https://github.com/firecracker-microvm/firecracker/issues/2046): The
+  PL061 GPIO controller backing the new aarch64 power button is always attached
+  and uses one extra GSI, which reduces the GSIs left for VirtIO devices. With
+  the MMIO transport, the new maximum is 91 devices on aarch64; x86_64 is
+  unaffected at 17. The PCI device limit remains 31 on both architectures.
+- [#6201](https://github.com/firecracker-microvm/firecracker/pull/6201):
+  Bounds-check every virtio queue access against the ranges validated at
+  activation, adding defense in depth against out-of-bounds accesses caused by
+  changes to an active queue's configuration. The MMIO and PCI transports
+  already reject queue configuration writes after `DRIVER_OK`, so a guest cannot
+  reach this condition.
+- [#6233](https://github.com/firecracker-microvm/firecracker/pull/6233): When
+  guest memory is backed by a memfd (currently, when a vhost-user device is
+  configured), the hotpluggable memory region is now placed in the same memfd as
+  guest DRAM, with the same layout as a memory snapshot file. The memfd is thus
+  as large as DRAM plus the hotpluggable region, and the jailer's `fsize`
+  resource limit, if set, must be at least `mem_size_mib + total_size_mib` (in
+  bytes) for Firecracker to boot.
+- [#6237](https://github.com/firecracker-microvm/firecracker/pull/6237): Balloon
+  discards on hugetlbfs-backed memory now free the whole huge pages inside each
+  range and zero the partial huge pages at either end. Previously, a range with
+  partial huge pages either failed or kept their old contents. Because zeroing
+  allocates huge pages that were not backed yet, use free page reporting or
+  hinting instead of the traditional balloon with hugetlbfs.
+- [#6280](https://github.com/firecracker-microvm/firecracker/pull/6280): When
+  the guest negotiates `VIRTIO_NET_F_MRG_RXBUF`, the network device now reads
+  each frame from the TAP device into only as many receive buffers as the
+  largest frame needs, instead of every buffer the guest has made available.
+  This lowers the cost of receiving each frame and improves receive throughput
+  for small packets.
+- [#6354](https://github.com/firecracker-microvm/firecracker/pull/6354): Unified
+  the saved virtio device state across the MMIO and PCI transports and dropped
+  the redundant PCI SBDF from the saved state.
+- [#6413](https://github.com/firecracker-microvm/firecracker/pull/6413):
+  Firecracker now prints the error that makes it exit, and logs API request
+  parsing errors, using their human-readable message instead of the Rust debug
+  representation. Together with the other changes in this pull request, this
+  reduces the size of the `firecracker` binary's code by about 10% (297 KiB on
+  x86_64, 247 KiB on aarch64).
+- [#6321](https://github.com/firecracker-microvm/firecracker/pull/6321): The
+  memory hotplug configuration now rejects a `slot_size_mib` that isn't a
+  multiple of 64 host pages. This only affects hosts with pages larger than 32
+  KiB: with 64 KiB pages, slots must be a multiple of 4 MiB.
+- [#6445](https://github.com/firecracker-microvm/firecracker/pull/6445): MMDS
+  now requires CRLF line endings in the request line and header lines of a guest
+  request, as HTTP/1.1 specifies. A request carrying a bare CR or LF there
+  receives a `400` response, and the connection is closed.
+- [#6445](https://github.com/firecracker-microvm/firecracker/pull/6445): MMDS
+  now rejects a guest request whose headers could make another HTTP
+  implementation expect a body: a `Transfer-Encoding` header, a `Content-Length`
+  other than a single `Content-Length: 0`, or a header name that is not an HTTP
+  token. MMDS requests never carry a body, so no valid request needs any of
+  these. Such a request receives a `400` response, and the connection is closed.
+- [#6456](https://github.com/firecracker-microvm/firecracker/pull/6456): Raised
+  the maximum number of vCPUs of a KVM microVM from 32 to 64. CPUID leaf 0xB
+  (and 0x1F where present) subleaf 1 `EAX[4:0]` now reports 6 instead of 5 for
+  every microVM; the topology a guest reports is unchanged.
+- [#6362](https://github.com/firecracker-microvm/firecracker/pull/6362): If the
+  vCPUs fail to resume at the end of `InstanceStart`, Firecracker now exits
+  instead of returning an error and staying in the pre-boot state, as it already
+  does when resuming after `PUT /snapshot/load` fails. The microVM is fully
+  built at that point, so `InstanceStart` cannot be retried safely. Boot
+  failures before that point are unchanged and can still be retried.
+- [#6362](https://github.com/firecracker-microvm/firecracker/pull/6362):
+  `GET /machine-config` and `GET /vm/config` on a microVM restored from a
+  snapshot now report the memory backend given to `PUT /snapshot/load` in the
+  `mem_backend` field of the machine configuration, whatever its type (`File`
+  for a restore with the deprecated `mem_file_path`).
+- [#6477](https://github.com/firecracker-microvm/firecracker/pull/6477): A
+  microVM restored from a snapshot now saves that snapshot's vCPU register set
+  in subsequent snapshots, whichever host it runs on: the same registers, in the
+  same order, and on aarch64 the same CPU feature ID register values. Previously
+  it saved the registers that its current host reports, so its snapshots could
+  include registers that the host the snapshot came from cannot restore, for
+  example after a move to a newer host kernel. Guest writes to registers that
+  only the current host reports may not survive a restore, and the original host
+  must still accept the saved values. Registers removed with
+  `snapshot-editor edit-vmstate remove-regs` now stay out of later snapshots
+  too. See
+  [Where can I resume my snapshots?](docs/snapshotting/snapshot-support.md#where-can-i-resume-my-snapshots).
+
+### Deprecated
+
+### Removed
+
+- [#6223](https://github.com/firecracker-microvm/firecracker/pull/6223): Custom
+  CPU template JSON files are no longer included in release artifacts. The
+  template definitions remain available in `tests/data/custom_cpu_templates`.
+
+### Fixed
+
+- [#6490](https://github.com/firecracker-microvm/firecracker/issues/6490): Fixed
+  the jailer not creating `/dev/nitro_enclaves` and `/dev/userfaultfd` in the
+  jail when their minor number is below 100. The kernel pads such minors with
+  spaces in `/proc/misc`, which the parser did not handle. On 5.10 hosts this
+  affected `/dev/nitro_enclaves` every time.
+
+- [#6302](https://github.com/firecracker-microvm/firecracker/issues/6302): Fixed
+  AMX tile state being lost after a snapshot restore. The IA32_XFD and
+  IA32_XFD_ERR MSRs are now saved in snapshots. Without them a restored guest
+  had IA32_XFD cleared while its kernel still held the old value, so tasks using
+  AMX lost their tile data at the next context switch.
+
+- [#6283](https://github.com/firecracker-microvm/firecracker/pull/6283): Fixed
+  snapshot restore with the `File` memory backend rejecting a block device as
+  `backend_path`. Since v1.14.0 the memory file size was read with `fstat`,
+  which reports 0 for block devices; it is now read with `lseek`.
+
+- [#6256](https://github.com/firecracker-microvm/firecracker/pull/6256): Fixed
+  host sockets that never send their `CONNECT <port>\n` command piling up
+  without limit on the vsock Unix socket. Such sockets now count towards the
+  vsock connection limit. When the limit is reached, a new connection from
+  either the host or the guest closes the oldest such socket to make room.
+
+- [#6254](https://github.com/firecracker-microvm/firecracker/pull/6254) Fixed
+  pausing a vCPU with an unfinished MMIO or port-I/O instruction. Pending I/O
+  now completes before the vCPU pauses, so snapshots include its effects without
+  executing further guest instructions.
+
+- [#6315](https://github.com/firecracker-microvm/firecracker/pull/6315): Fixed
+  the vsock device mixing up a guest-initiated connection with a host-initiated
+  one when the guest connected to a port in the `[2^30, 2^31)` range, which is
+  used for host-side ports of host-initiated connections. Guest connection
+  requests to ports in this range are now refused.
+
+- [#6331](https://github.com/firecracker-microvm/firecracker/pull/6331): Fixed
+  MMDS TCP retransmissions. Since responses larger than one segment were
+  supported, every retransmission of response data failed, counting
+  `mmds.tx_errors`; the guest's connection then stalled until it acknowledged
+  everything, or was reset if a segment had been lost. Responses are now resent
+  from the oldest unacknowledged byte.
+
+- [#6208](https://github.com/firecracker-microvm/firecracker/pull/6208): Fixed
+  the vsock device stalling the VMM thread when the guest connects to a
+  host-side Unix socket whose accept backlog is full. Such connection requests
+  are now refused instead.
+
+- [#6218](https://github.com/firecracker-microvm/firecracker/pull/6218): Bumped
+  `vm-superio` to 0.8.2, fixing serial console input being dropped while the
+  guest has the UART interrupts masked. The Linux 8250 console masks IER for the
+  duration of every `printk` and expects the RX interrupt to be re-asserted once
+  it restores IER, so input that arrived meanwhile stayed in the FIFO and was
+  never delivered to the guest.
+
+- [#6204](https://github.com/firecracker-microvm/firecracker/pull/6204):
+  Hotplugging a vhost-user block device (`PUT /drives/{id}` with `socket`) to a
+  microVM booted without any vhost-user device, or restored from a snapshot
+  memory file, now fails with 400. The vhost-user backend cannot map such guest
+  memory, so the request used to return 204 and the device then failed to
+  activate.
+
+- [#6211](https://github.com/firecracker-microvm/firecracker/pull/6211): Fixed
+  the rate limiter permanently throttling a device when a single request
+  exceeded the bucket size by less than one millisecond's worth of tokens. The
+  overconsumption debt was truncated to `0ms`, which disarmed the underlying
+  timerfd while the limiter stayed marked as blocked, so the timer never fired
+  and the device I/O hung until the microVM was restarted. The debt is now
+  computed in nanoseconds and rounded up.
+
+- [#6200](https://github.com/firecracker-microvm/firecracker/pull/6200): Fixed
+  snapshot restore on x86_64 leaving vCPUs with different TSC offsets, which
+  could make guest clocks using the `tsc` clocksource move backwards when a task
+  migrated between vCPUs. On host kernels supporting `KVM_VCPU_TSC_CTRL` (Linux
+  5.16 and later), the restored TSC offset of vCPU 0 is now applied to all vCPUs
+  before they start running.
+
+- [#6253](https://github.com/firecracker-microvm/firecracker/pull/6253),
+  [#6274](https://github.com/firecracker-microvm/firecracker/pull/6274): Guest
+  memory written by the virtio devices is now tracked more accurately. This will
+  lead to smaller incremental snapshots when dirty tracking is enabled.
+
+- [#6278](https://github.com/firecracker-microvm/firecracker/issues/6278): Fixed
+  the reset of a virtio-block device using the `Async` io engine failing when a
+  signal interrupted the wait for its in-flight requests, which left the device
+  unusable for the rest of the microVM's lifetime. The reset now waits until
+  every in-flight request has completed.
+
+- [#6406](https://github.com/firecracker-microvm/firecracker/pull/6406): Fixed
+  the API server logging MMDS request bodies in cleartext when the request path
+  was not exactly `/mmds`. Paths such as `/mmds/` or `//mmds` reach the MMDS
+  handler too, but were not recognized as MMDS by the log redaction.
+
+- [#6388](https://github.com/firecracker-microvm/firecracker/pull/6388): Fixed
+  microVM creation and snapshot restore taking 20-50 ms longer on hosts running
+  Linux 6.18 or newer, by registering guest memory and pmem memslots before
+  creating the vCPUs and the devices. Intel hosts still pay one ~25 ms wait at
+  vCPU creation, which only a kernel fix can remove.
+
+- [#6301](https://github.com/firecracker-microvm/firecracker/pull/6301): Fixed
+  snapshot restore on aarch64 hosts with a GICv2 interrupt controller, such as
+  the Raspberry Pi 5. The previous implementation accidentally shifted the vCPU
+  number bits twice, making all of the vCPU numbers 0 and breaking snapshot
+  restore of VMs with more than one vCPU.
+
+- [#6321](https://github.com/firecracker-microvm/firecracker/pull/6321): Fixed
+  dirty pages being lost when syncing the memory file, or reading KVM's dirty
+  log, failed during snapshot creation, so the next Diff snapshot left them out.
+  They are now marked dirty again.
+
+- [#6445](https://github.com/firecracker-microvm/firecracker/pull/6445): Fixed
+  MMDS treating the bytes that follow a request it could not parse as a request
+  of their own. Those bytes may belong to the rejected request, such as a body
+  it declared, in which case they were parsed and answered separately. MMDS now
+  sends the error response, discards everything else received on that
+  connection, and closes it once the response has been acknowledged. Data the
+  guest sends after that resets the connection.
+
+- [#6501](https://github.com/firecracker-microvm/firecracker/pull/6501): Fixed
+  snapshots not saving guest CET state. After a restore, a guest using IBT or
+  shadow stacks ran without it enforced. Only hosts running Linux 6.18 or later
+  let guests use CET. Snapshots also did not save the `AMD64_VIRT_SPEC_CTRL` MSR
+  on AMD hosts, so after a restore it read back as 0 instead of the value the
+  guest had written.
+
+- [#6477](https://github.com/firecracker-microvm/firecracker/pull/6477): Fixed a
+  failure when creating a snapshot or dumping the CPU configuration on x86_64 if
+  Firecracker needed to read 256 or more model-specific registers.
+
+- [#6477](https://github.com/firecracker-microvm/firecracker/pull/6477): Fixed
+  missing MSRs in snapshots of restored x86_64 microVMs. Firecracker previously
+  saved only MSRs from its filtered KVM list, which could drop MSRs set by a CPU
+  template or required by the guest CPUID.
+
+## [1.18.0]
+
+### Added
+
+- [#6393](https://github.com/firecracker-microvm/firecracker/pull/6393): Added
+  support for Nitro Sandboxes. Firecracker can now launch and manage isolated
+  VMs that the Nitro Hypervisor carves out of the parent EC2 instance, as an
+  alternative to KVM. Firecracker drives the Nitro Enclaves driver
+  (`/dev/nitro_enclaves`) instead of `/dev/kvm`, and keeps its existing API,
+  jailer and virtio device model. A sandbox is configured with the new
+  `PUT /enclave` API, in confidential or direct mode. See the
+  [Nitro Sandboxes documentation](docs/nitro-sandboxes/README.md).
+
+## [1.17.0]
+
+### Added
+
+- [#5891](https://github.com/firecracker-microvm/firecracker/pull/5891): Added
+  support for virtio device reset.
+- [#5983](https://github.com/firecracker-microvm/firecracker/pull/5983): Add two
+  optional metrics fields, set via `PUT /metrics` or a config file: `emit_id`
+  emits the microVM instance id under a top-level `id` field, and `properties`
+  emits operator-defined key-value pairs under a top-level `properties` field.
+  Each is opt-in and independent. See [metrics documentation](docs/metrics.md).
+- [#6003](https://github.com/firecracker-microvm/firecracker/pull/6003): Added a
+  new option `Transparent` for the `huge_pages` setting. If set, Firecracker
+  will use transparent huge pages for the guest memory via
+  `madvise(MADV_HUGEPAGE)`. Guest memory must be a multiple of 2MB when using
+  this option.
+- [#6013](https://github.com/firecracker-microvm/firecracker/pull/6013),
+  [#6017](https://github.com/firecracker-microvm/firecracker/pull/6017),
+  [#6021](https://github.com/firecracker-microvm/firecracker/pull/6021): Added
+  official support for 6.18 microVM guest kernels.
+- [#6037](https://github.com/firecracker-microvm/firecracker/pull/6037): Added
+  support for booting `bzImage` guest kernels on x86_64, in addition to the
+  existing uncompressed ELF (`vmlinux`) images. The kernel image format is
+  detected automatically, so no configuration change is required.
+- [#6064](https://github.com/firecracker-microvm/firecracker/pull/6064): Added
+  the `huge_pages` field to `PUT /snapshot/load`, allowing the restored microVM
+  to reuse the snapshot's host page configuration or select `None`,
+  `Transparent`, or `2M`.
+- [#6109](https://github.com/firecracker-microvm/firecracker/pull/6109): Added
+  an optional `sync_snapshot_files` field to the `PUT /snapshot/create` API,
+  defaulting to `true`. It controls whether the snapshot state and guest memory
+  files are synced to disk (`fsync`) before the request returns. Setting it to
+  `false` returns without waiting for the writeback, making snapshot creation
+  faster at the cost of durability across a host crash; the data stays in the
+  host page cache, so same-host reads still see the full contents. Block device
+  backing files are always `fsync`'d regardless. See
+  [snapshot documentation](docs/snapshotting/snapshot-support.md).
+- [#6116](https://github.com/firecracker-microvm/firecracker/pull/6116): On
+  aarch64, enable `KVM_CAP_ARM_WRITABLE_IMP_ID_REGS` when the host kernel offers
+  it (Linux 6.15 and later), adding support for custom CPU templates that modify
+  the implementation ID registers (`MIDR_EL1`, `REVIDR_EL1`, `AIDR_EL1`). Such
+  templates previously failed at boot with
+  `Failed to set register ... Invalid argument` because KVM rejects the write
+  unless the capability is enabled on the VM.
+- [#6145](https://github.com/firecracker-microvm/firecracker/pull/6145): Added
+  official support for AWS Graviton5 (m9g.metal-48xl) instances.
+- [#6098](https://github.com/firecracker-microvm/firecracker/pull/6098): Added
+  new VIRTIO_BLK_F_BLK_SIZE and VIRTIO_BLK_F_TOPOLOGY features to the
+  virtio-block device. More information is in the new [block](docs/block.md)
+  documentation.
+- [#6142](https://github.com/firecracker-microvm/firecracker/pull/6142): Add
+  opt-in virtio-blk discard support for writable `Sync` IO engine drives through
+  the `discard` drive configuration field. See the
+  [block discard documentation](docs/api_requests/block-discard.md).
+
+### Changed
+
+- [#6115](https://github.com/firecracker-microvm/firecracker/pull/6115): Changed
+  the T2S CPU template to set the `FB_CLEAR` bit of `MSR_IA32_ARCH_CAPABILITIES`
+  to 1. This lets guest kernels recognize that the `VERW` instruction clears
+  fill buffers, including on host kernels before v6.4 that cannot expose
+  `FLUSH_L1D`.
+- [#6172](https://github.com/firecracker-microvm/firecracker/pull/6172): Gate
+  CLIRD_EL1 override to only happen on host kernels equal or newer than 6.10
+  release. This aliviates the guest performance regression seen on host kernels
+  in range \[6.3..6.10) correlated to incorrect cpu cache topology presented to
+  the guest.
+
+### Deprecated
+
+### Removed
+
+### Fixed
+
+- [#6100](https://github.com/firecracker-microvm/firecracker/pull/6100): Fixed
+  the vsock device permanently suppressing RX (host-to-guest) delivery after a
+  bare pause/resume cycle (`PATCH /vm` with `Paused` then `Resumed`, without a
+  snapshot). The resume kick armed the `TRANSPORT_RESET` RX gate even though no
+  reset event had been sent, so the guest could never acknowledge it and every
+  new host-initiated connection made after the resume hung forever. The gate is
+  now part of the persisted device state and the resume kick respects it instead
+  of arming it.
+- [#6174](https://github.com/firecracker-microvm/firecracker/pull/6174): Fixed
+  `virtio-mem` leaving unplugged memory writable by the VMM, and potentially
+  unmapped, on microVMs restored from a snapshot memory file. Firecracker now
+  maps each slot straight to the protection it should have, with the
+  `MAP_NORESERVE` flag, and aborts if the re-map fails.
+- [#6174](https://github.com/firecracker-microvm/firecracker/pull/6174): Fixed
+  `virtio-mem` discarding the whole hotpluggable region on every `UNPLUG_ALL`
+  request, even when nothing was plugged. The discard is now skipped when the
+  range has no plugged blocks.
+- [#6176](https://github.com/firecracker-microvm/firecracker/pull/6176): Fixed
+  `virtio-mem` leaving its block accounting inconsistent with the KVM memory
+  slots if a plug or unplug request failed part way through. Firecracker now
+  commits each slot's state only after its KVM update succeeds, so a partial
+  failure leaves the block state and the KVM slots reflecting exactly the slots
+  that were updated.
+- [#5956](https://github.com/firecracker-microvm/firecracker/pull/5956): Fixed a
+  TOCTOU race in the aarch64 jailer when setting ownership of the CPU cache and
+  `MIDR_EL1` information files copied into the chroot.
+- [#6076](https://github.com/firecracker-microvm/firecracker/pull/6076): Fixed
+  memory hotplug sizes silently wrapping when converted from MiB to bytes.
+  `requested_size_mib` on `PATCH /hotplug/memory` and `total_size_mib`,
+  `block_size_mib` and `slot_size_mib` on `PUT /hotplug/memory` are now bounded
+  to 32 bits. Values above that previously wrapped to a smaller byte count, so a
+  large enough request was accepted as a 0-byte region instead of being
+  rejected.
+- [#6031](https://github.com/firecracker-microvm/firecracker/pull/6031),
+  [#6041](https://github.com/firecracker-microvm/firecracker/pull/6041),
+  [#6077](https://github.com/firecracker-microvm/firecracker/pull/6077): Fixed
+  the vsock device re-arming its host-stream `EPOLLIN` interest while received
+  data was still awaiting a guest RX buffer, which could busy-spin the event
+  thread until the guest posted buffers. The device now drains the host stream
+  fully across successive RX operations instead of one packet per event loop
+  iteration, reducing the host-side CPU cost per gigabit of host-to-guest
+  traffic by up to ~50% and improving host-to-guest throughput by ~44% (median)
+  in most configurations. On single-vcpu microVMs on the newest Intel hosts
+  (m7i, m8i), host-to-guest throughput may instead decrease by ~15% (median),
+  where the single guest vCPU rather than the host becomes the bottleneck.
+  Terminating a connection now also discards its TX buffer, so the device stops
+  advertising `EPOLLOUT` for a host stream it will never write to again, which
+  could otherwise busy-spin the event thread indefinitely.
+- [#6083](https://github.com/firecracker-microvm/firecracker/pull/6083): Fixed a
+  vhost-user-block device backed by a readonly backend not being treated as
+  readonly. The `VIRTIO_BLK_F_RO` check read the acked feature set after it had
+  been narrowed to the vhost-user protocol bit, so it never matched, and a
+  readonly vhost-user root device was given `rw` on the guest kernel cmdline.
+- [#6086](https://github.com/firecracker-microvm/firecracker/pull/6086),
+  [#6143](https://github.com/firecracker-microvm/firecracker/pull/6143): Fixed a
+  deadlock in the logger: a signal handler that logs while the interrupted
+  thread is already logging would hang the VMM and its API socket. This is
+  reachable whenever a `SIGPIPE` is raised by Firecracker's own log write, for
+  example when logging to `stdout` and the reader of that pipe exits. The logger
+  now uses an `RwLock`, and `sigpipe_handler` only increments the
+  `signals.sigpipe` metric instead of logging, so it no longer emits a
+  `Received signal 13, code 0.` line.
+- [#6120](https://github.com/firecracker-microvm/firecracker/pull/6120): Fixed a
+  bug caused by a KVM behavior change introduced in Linux 6.13, which requires
+  guest CPUID to be set before userspace reads CPUID-dependent MSRs. On x86_64
+  with Linux 6.18 host kernels, Firecracker read the base values of those MSRs
+  before setting guest CPUID, so KVM returned zero for such MSRs and CPU
+  templates consequently used zero for bits configured for passthrough.
+  Firecracker now sets guest CPUID before reading MSRs to be modified by CPU
+  templates, so passthrough bits retain their KVM-provided values and features
+  such as eIBRS remain exposed to the guest.
+
+## [1.16.1]
+
+### Fixed
+
+- [#5959](https://github.com/firecracker-microvm/firecracker/pull/5959):
+  Reverted the use of `O_NOFOLLOW` for the jailer's cgroup and network namespace
+  file operations, so symlinks are again allowed in these paths.
+- [#5958](https://github.com/firecracker-microvm/firecracker/pull/5958): Fixed a
+  bug that caused vsock guest-to-host connections to time out after snapshot
+  restore, triggered by taking a snapshot with a TX descriptor in-flight. On
+  restore the device now replays the TX queue notification so in-flight TX
+  descriptors are re-processed and notification suppression is re-armed.
+
+## [1.16.0]
+
+### Added
+
 - [#5786](https://github.com/firecracker-microvm/firecracker/pull/5786): Added
   developer preview support for hotplugging and hot-unplugging PCI virtio
   devices (block, pmem, net) on a running microVM. The guest must manually
@@ -44,6 +521,9 @@ and this project adheres to
   `rng-seed` FDT node for aarch64 guests which provides an initial random seed
   for the guest to use. This helps older aarch64 machines which do not have
   hardware random generators.
+- Added support for Linux 6.18 host kernels alongside the existing 5.10 and 6.1
+  host kernels. See the [kernel support policy](docs/kernel-policy.md) for
+  details.
 
 ### Changed
 
@@ -105,6 +585,10 @@ and this project adheres to
   Corrected the OpenAPI spec for `PATCH /balloon/hinting/start` and
   `PATCH /balloon/hinting/stop` to declare `204 No Content` instead of `200`,
   matching the actual runtime response.
+- [#5882](https://github.com/firecracker-microvm/firecracker/pull/5882): Fixed a
+  race in the vsock device where, after snapshot restore, the RX queue could
+  deliver data to the guest before it had acknowledged the TRANSPORT_RESET
+  event, causing established connections to break.
 
 ## [1.15.0]
 
@@ -132,8 +616,9 @@ and this project adheres to
 
 - [#5564](https://github.com/firecracker-microvm/firecracker/pull/5564): which
   added support for VMClock, uses one extra GSI for the VMClock device itself
-  which reduces the available GSIs for VirtIO devices. New maximum values is 92
-  devices on Aarch64 and 17 devices on x86.
+  which reduces the available GSIs for VirtIO devices. With the MMIO transport,
+  the new maximum values are 92 devices on Aarch64 and 17 devices on x86. The
+  PCI device limit remains 31 on both architectures.
 - [#5631](https://github.com/firecracker-microvm/firecracker/pull/5631): Update
   binary copy process inside Jailer to disallow symlinks and hardlinks at the
   destination path and change ownership of the copied binary to the specified
@@ -1249,7 +1734,7 @@ and this project adheres to
 - Added new jailer command line argument `--cgroup` which allow the user to
   specify the cgroups that are going to be set by the Jailer.
 - Added full support for AMD CPUs (General Availability). More details
-  [here](README.md#supported-platforms).
+  [here](README.md#tested-platforms).
 
 ### Fixed
 

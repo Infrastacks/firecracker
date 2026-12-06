@@ -19,13 +19,11 @@ use crate::devices::virtio::device::{ActiveState, DeviceState, VirtioDevice, Vir
 use crate::devices::virtio::generated::virtio_blk::{VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_RO};
 use crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1;
 use crate::devices::virtio::generated::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
-use crate::devices::virtio::queue::Queue;
+use crate::devices::virtio::queue::{Queue, QueueConfig};
 use crate::devices::virtio::transport::{VirtioInterrupt, VirtioInterruptType};
 use crate::devices::virtio::vhost_user::{VhostUserHandleBackend, VhostUserHandleImpl};
-use crate::devices::virtio::vhost_user_metrics::{
-    VhostUserDeviceMetrics, VhostUserMetricsPerDevice,
-};
-use crate::logger::{IncMetric, StoreMetric, error, log_dev_preview_warning};
+use crate::devices::virtio::vhost_user_metrics::{METRICS, VhostUserDeviceMetrics};
+use crate::logger::{IncMetric, StoreMetric, log_dev_preview_warning};
 use crate::utils::u64_to_usize;
 use crate::vmm_config::drive::BlockDeviceConfig;
 use crate::vstate::memory::GuestMemoryMmap;
@@ -67,19 +65,31 @@ impl TryFrom<&BlockDeviceConfig> for VhostUserBlockConfig {
     type Error = VhostUserBlockError;
 
     fn try_from(value: &BlockDeviceConfig) -> Result<Self, Self::Error> {
-        if let (Some(socket), None, None, None, None) = (
-            &value.socket,
-            &value.is_read_only,
-            &value.path_on_host,
-            &value.rate_limiter,
-            &value.file_engine_type,
-        ) {
+        // No `..` on purpose: adding a field to `BlockDeviceConfig` must force
+        // a decision on whether vhost-user supports it.
+        if let BlockDeviceConfig {
+            drive_id,
+            partuuid,
+            is_root_device,
+            cache_type,
+            socket: Some(socket),
+            dmb_size_mib: None,
+            is_read_only: None,
+            discard: None,
+            num_queues: None,
+            path_on_host: None,
+            rate_limiter: None,
+            file_engine_type: None,
+            image_format: None,
+            blk_size: None,
+            topology: None,
+        } = value
+        {
             Ok(Self {
-                drive_id: value.drive_id.clone(),
-                partuuid: value.partuuid.clone(),
-                is_root_device: value.is_root_device,
-                cache_type: value.cache_type,
-
+                drive_id: drive_id.clone(),
+                partuuid: partuuid.clone(),
+                is_root_device: *is_root_device,
+                cache_type: *cache_type,
                 socket: socket.clone(),
             })
         } else {
@@ -95,13 +105,8 @@ impl From<VhostUserBlockConfig> for BlockDeviceConfig {
             partuuid: value.partuuid,
             is_root_device: value.is_root_device,
             cache_type: value.cache_type,
-
-            is_read_only: None,
-            path_on_host: None,
-            rate_limiter: None,
-            file_engine_type: None,
-
             socket: Some(value.socket),
+            ..Default::default()
         }
     }
 }
@@ -174,7 +179,7 @@ impl<T: VhostUserHandleBackend> VhostUserBlockImpl<T> {
 
         let mut vu_handle = VhostUserHandleImpl::<T>::new(&config.socket, NUM_QUEUES)
             .map_err(VhostUserBlockError::VhostUser)?;
-        let (acked_features, acked_protocol_features) = vu_handle
+        let (backend_acked_features, acked_protocol_features) = vu_handle
             .negotiate_features(requested_features, requested_protocol_features)
             .map_err(VhostUserBlockError::VhostUser)?;
 
@@ -205,14 +210,25 @@ impl<T: VhostUserHandleBackend> VhostUserBlockImpl<T> {
             u64_to_usize(NUM_QUEUES)];
         let device_state = DeviceState::Inactive;
 
-        // We negotiated features with backend. Now these acked_features
-        // are available for guest driver to choose from.
-        let avail_features = acked_features;
-        let acked_features = acked_features & VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
-        let read_only = acked_features & (1 << VIRTIO_BLK_F_RO) != 0;
+        let read_only = backend_acked_features & (1 << VIRTIO_BLK_F_RO) != 0;
+
+        // Whatever the backend acked is what the guest driver is offered.
+        let avail_features = backend_acked_features;
+        // The guest has acked nothing yet. The vhost-user protocol bit is
+        // pre-seeded because the guest never negotiates it but the backend
+        // expects it kept.
+        let acked_features =
+            backend_acked_features & VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
         let vhost_user_block_metrics_name = format!("block_{}", config.drive_id);
 
-        let metrics = VhostUserMetricsPerDevice::alloc(vhost_user_block_metrics_name);
+        let metrics = Arc::clone(
+            METRICS
+                .write()
+                .unwrap()
+                .entry(vhost_user_block_metrics_name.clone())
+                .or_insert_with(|| Arc::new(VhostUserDeviceMetrics::default())),
+        );
+
         let delta_us = get_time_us(ClockType::Monotonic) - start_time;
         metrics.init_time_us.store(delta_us);
 
@@ -253,14 +269,13 @@ impl<T: VhostUserHandleBackend> VhostUserBlockImpl<T> {
         }
     }
 
-    pub fn config_update(&mut self) -> Result<(), VhostUserBlockError> {
+    pub fn update_config(&mut self) -> Result<(), VhostUserBlockError> {
         let start_time = get_time_us(ClockType::Monotonic);
-        let interrupt = self
-            .device_state
-            .active_state()
-            .expect("Device is not initialized")
-            .interrupt
-            .clone();
+
+        let Some(device_state) = self.device_state.active_state() else {
+            return Err(VhostUserBlockError::DeviceNotActive);
+        };
+        let interrupt = device_state.interrupt.clone();
 
         // This buffer is used for config size check in vhost crate.
         let buffer = [0u8; BLOCK_CONFIG_SPACE_SIZE as usize];
@@ -308,16 +323,20 @@ where
         self.acked_features = acked_features;
     }
 
-    fn queues(&self) -> &[Queue] {
-        &self.queues
+    fn num_queues(&self) -> usize {
+        self.queues.len()
     }
 
-    fn queues_mut(&mut self) -> &mut [Queue] {
-        &mut self.queues
+    fn queue_config(&self, index: usize) -> Option<&QueueConfig> {
+        self.queues.get(index).map(|queue| &queue.config)
     }
 
-    fn queue_events(&self) -> &[EventFd] {
-        &self.queue_evts
+    fn queue_config_mut(&mut self, index: usize) -> Option<&mut QueueConfig> {
+        self.queues.get_mut(index).map(|queue| &mut queue.config)
+    }
+
+    fn queue_event(&self, index: usize) -> Option<&EventFd> {
+        self.queue_evts.get(index)
     }
 
     fn interrupt_trigger(&self) -> &dyn VirtioInterrupt {
@@ -328,14 +347,8 @@ where
             .deref()
     }
 
-    fn read_config(&self, offset: u64, data: &mut [u8]) {
-        if let Some(config_space_bytes) = self.config_space.as_slice().get(u64_to_usize(offset)..) {
-            let len = config_space_bytes.len().min(data.len());
-            data[..len].copy_from_slice(&config_space_bytes[..len]);
-        } else {
-            error!("Failed to read config space");
-            self.metrics.cfg_fails.inc();
-        }
+    fn config_as_bytes(&self) -> &[u8] {
+        self.config_space.as_slice()
     }
 
     fn write_config(&mut self, _offset: u64, _data: &[u8]) {
@@ -349,6 +362,8 @@ where
         mem: GuestMemoryMmap,
         interrupt: Arc<dyn VirtioInterrupt>,
     ) -> Result<(), ActivateError> {
+        assert!(!self.is_activated());
+
         for q in self.queues.iter_mut() {
             q.initialize(&mem)
                 .map_err(ActivateError::QueueMemoryError)?;
@@ -379,6 +394,28 @@ where
     fn is_activated(&self) -> bool {
         self.device_state.is_activated()
     }
+
+    fn deactivate(&mut self) {
+        self.device_state = DeviceState::Inactive;
+    }
+
+    fn _reset(&mut self) -> bool {
+        // TODO: stop the backend before reporting success. The backend keeps the guest
+        // memory it received at activation and keeps serving the device, so it may write
+        // into pages that the guest has already freed and reused.
+        // https://github.com/firecracker-microvm/firecracker/issues/6277
+        false
+    }
+
+    fn reset_queues(&mut self) {
+        self.queues.iter_mut().for_each(Queue::reset);
+    }
+
+    fn commit_dirty(&self) {
+        for queue in &self.queues {
+            queue.commit_dirty();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -393,40 +430,76 @@ mod tests {
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
-    use crate::devices::virtio::block::virtio::device::FileEngineType;
+    use crate::devices::virtio::block::virtio::device::{DiskImageFormat, FileEngineType};
     use crate::devices::virtio::test_utils::{VirtQueue, default_interrupt, default_mem};
     use crate::devices::virtio::transport::mmio::VIRTIO_MMIO_INT_CONFIG;
     use crate::devices::virtio::vhost_user::tests::create_mem;
     use crate::test_utils::create_tmp_socket;
+    use crate::vmm_config::enclave::DmbSizeMib;
     use crate::vstate::memory::GuestAddress;
 
     #[test]
     fn test_from_config() {
-        let block_config = BlockDeviceConfig {
+        let mut block_config = BlockDeviceConfig {
             drive_id: "".to_string(),
             partuuid: None,
             is_root_device: false,
             cache_type: CacheType::Unsafe,
+            dmb_size_mib: None,
 
             is_read_only: None,
+            discard: None,
+            num_queues: None,
             path_on_host: None,
             rate_limiter: None,
             file_engine_type: None,
+            image_format: None,
+            blk_size: None,
+            topology: None,
 
             socket: Some("sock".to_string()),
         };
         VhostUserBlockConfig::try_from(&block_config).unwrap();
 
+        for image_format in [DiskImageFormat::Raw, DiskImageFormat::Vmdk] {
+            let config = BlockDeviceConfig {
+                image_format: Some(image_format),
+                ..block_config.clone()
+            };
+            assert!(matches!(
+                VhostUserBlockConfig::try_from(&config),
+                Err(VhostUserBlockError::Config)
+            ));
+        }
+
+        block_config.dmb_size_mib = Some(DmbSizeMib::try_from(2).unwrap());
+        assert!(matches!(
+            VhostUserBlockConfig::try_from(&block_config),
+            Err(VhostUserBlockError::Config)
+        ));
+
+        let block_config = BlockDeviceConfig {
+            num_queues: std::num::NonZeroU16::new(1),
+            ..block_config
+        };
+        VhostUserBlockConfig::try_from(&block_config).unwrap_err();
+
         let block_config = BlockDeviceConfig {
             drive_id: "".to_string(),
             partuuid: None,
             is_root_device: false,
             cache_type: CacheType::Unsafe,
+            dmb_size_mib: None,
 
             is_read_only: Some(true),
+            discard: None,
+            num_queues: None,
             path_on_host: Some("path".to_string()),
             rate_limiter: None,
             file_engine_type: Some(FileEngineType::Sync),
+            image_format: None,
+            blk_size: None,
+            topology: None,
 
             socket: None,
         };
@@ -437,11 +510,17 @@ mod tests {
             partuuid: None,
             is_root_device: false,
             cache_type: CacheType::Unsafe,
+            dmb_size_mib: None,
 
             is_read_only: Some(true),
+            discard: None,
+            num_queues: None,
             path_on_host: Some("path".to_string()),
             rate_limiter: None,
             file_engine_type: Some(FileEngineType::Sync),
+            image_format: None,
+            blk_size: None,
+            topology: None,
 
             socket: Some("sock".to_string()),
         };
@@ -653,7 +732,7 @@ mod tests {
             VhostUserHeaderFlag::empty().bits()
         );
         assert!(!vhost_block.root_device);
-        assert!(!vhost_block.read_only);
+        assert!(vhost_block.read_only);
         assert_eq!(vhost_block.config_space, vec![0x69, 0x69, 0x69]);
 
         // Test some `VirtioDevice` methods
@@ -680,13 +759,16 @@ mod tests {
         vhost_block.write_config(0x69, &[0]);
         assert_eq!(vhost_block.config_space, vec![0x69, 0x69, 0x69]);
 
+        // Before device is active, update_config should error out
+        vhost_block.update_config().unwrap_err();
+
         // Testing [`config_update`]
         vhost_block.device_state = DeviceState::Activated(ActiveState {
             mem: default_mem(),
             interrupt: default_interrupt(),
         });
         vhost_block.config_space = vec![];
-        vhost_block.config_update().unwrap();
+        vhost_block.update_config().unwrap();
         assert_eq!(vhost_block.config_space, vec![0x69, 0x69, 0x69]);
         assert_eq!(
             vhost_block.interrupt_status().load(Ordering::SeqCst),
@@ -818,7 +900,7 @@ mod tests {
         let file = TempFile::new().unwrap().into_file();
         file.set_len(region_size as u64).unwrap();
         let regions = vec![(GuestAddress(0x0), region_size)];
-        let guest_memory = create_mem(file, &regions);
+        let guest_memory = create_mem(file, &regions, libc::MAP_SHARED);
         let q = VirtQueue::new(GuestAddress(0), &guest_memory, 16);
         vhost_block.queues[0] = q.create_queue();
         let interrupt = default_interrupt();

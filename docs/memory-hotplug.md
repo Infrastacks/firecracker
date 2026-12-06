@@ -1,5 +1,11 @@
 # Memory Hotplugging with virtio-mem
 
+> [!NOTE]
+>
+> Memory hotplugging is not available in a
+> [Nitro Sandbox](nitro-sandboxes/README.md), whose memory is donated in full at
+> boot. Configuring `virtio-mem` is rejected at `InstanceStart`.
+
 ## What is virtio-mem
 
 `virtio-mem` is a para-virtualized memory device that enables dynamic memory
@@ -56,16 +62,18 @@ started, the hotpluggable region will be completely unplugged.
 
 - `total_size_mib` (required): The maximum size of hotpluggable memory in MiB.
   This defines the upper bound of memory that can be added to the VM. Must be a
-  multiple of `slot_size_mib`.
+  multiple of `slot_size_mib`. The VM will fail to start if the requested region
+  does not fit in the address space reserved for hotpluggable memory.
 
 - `block_size_mib` (optional, default: 2): The size of individual memory blocks
   in MiB. Must be at least 2 MiB and a power of 2. Larger block sizes provide
   better performance but less granularity (harder for the guest to unplug).
 
 - `slot_size_mib` (optional, default: 128): The size of KVM memory slots in MiB.
-  Must be at least 128 MiB and a multiple of `block_size_mib`. Larger slot sizes
-  improve performance for large memory operations but reduce unplugging
-  protection efficiency.
+  Must be at least 128 MiB and a multiple of `block_size_mib`. On hosts with
+  pages larger than 32 KiB, it must also be a multiple of 64 host pages (4 MiB
+  with 64 KiB pages). Larger slot sizes improve performance for large memory
+  operations but reduce unplugging protection efficiency.
 
 It is recommended to leave these values to the default unless strict memory
 protection is required, in which case `block_size_mib` should be equal to
@@ -143,6 +151,9 @@ memory available to the guest by updating the requested size, which is the
 target that the guest should reach by requesting to plug or unplug memory
 blocks. The initial value of the requested size is 0 MiB, meaning that no
 hotpluggable memory blocks are plugged on VM boot.
+
+`requested_size_mib` must be a multiple of `block_size_mib` and must not exceed
+the configured `total_size_mib`.
 
 ### Hotplugging Memory
 
@@ -288,7 +299,8 @@ Firecracker provides the following guarantees about unplugged memory:
   protected.
 - **Unplugged memory blocks are freed**: When a memory block is unplugged, the
   backing pages are freed, for example using `madvise(MADV_DONTNEED)` for anon
-  memory, returning memory to the host at block granularity.
+  memory or `madvise(MADV_REMOVE)` for shared memfd memory, returning memory to
+  the host at block granularity.
 
 ### Trust Model
 
@@ -331,6 +343,14 @@ page on the next access.
 protection of unplugged memory from a `vhost-user` backend. A malicious guest
 driver may be able to trick the backend to access unplugged memory. This is not
 possible in Firecracker itself as unplugged memory slots are `mprotect`-ed.
+
+When a `vhost-user` device or a [memory backend](snapshotting/shared-memfd.md)
+is configured, the hotpluggable region is placed in the same `memfd` as guest
+DRAM, right after it, so the `memfd` is as large as a full memory snapshot file
+(`mem_size_mib` + `total_size_mib`). If Firecracker runs under the
+[jailer](jailer.md) with a `fsize` resource limit, the limit must cover this
+total size, or Firecracker will fail to boot. See the
+[vhost-user jailer notes](api_requests/block-vhost-user.md#resource-limit-in-jailer).
 
 [^uffd]: snapshotting/handling-page-faults-on-snapshot-resume.md#userfaultfd
 

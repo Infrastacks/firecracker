@@ -80,6 +80,7 @@ use std::fmt::Debug;
 use std::io::{ErrorKind, Write};
 use std::num::Wrapping;
 use std::os::unix::io::{AsRawFd, RawFd};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use vm_memory::GuestMemoryError;
@@ -90,10 +91,11 @@ use super::super::defs::uapi;
 use super::super::{VsockChannel, VsockEpollListener, VsockError};
 use super::txbuf::TxBuf;
 use super::{ConnState, PendingRx, PendingRxSet, VsockCsmError, defs};
-use crate::devices::virtio::vsock::metrics::METRICS;
+use crate::devices::virtio::vsock::metrics::VsockDeviceMetrics;
 use crate::devices::virtio::vsock::packet::{VsockPacketHeader, VsockPacketRx, VsockPacketTx};
 use crate::logger::{IncMetric, debug, error, info, warn};
 use crate::utils::wrap_usize_to_u32;
+use crate::vstate::memory::GuestMemoryMmap;
 
 /// Trait that vsock connection backends need to implement.
 ///
@@ -138,6 +140,8 @@ pub struct VsockConnection<S: VsockConnectionBackend> {
     /// Instant when this connection should be scheduled for immediate termination, due to some
     /// timeout condition having been fulfilled.
     expiry: Option<Instant>,
+    /// Metrics per device counter
+    metrics: Arc<VsockDeviceMetrics>,
 }
 
 impl<S> VsockChannel for VsockConnection<S>
@@ -159,11 +163,15 @@ where
     /// - `Err(VsockError::NoData)`: there was no data available with which to fill in the packet;
     /// - `Err(VsockError::PktBufMissing)`: the packet would've been filled in with data, but it is
     ///   missing the data buffer.
-    fn recv_pkt(&mut self, pkt: &mut VsockPacketRx) -> Result<(), VsockError> {
+    fn recv_pkt(
+        &mut self,
+        mem: &GuestMemoryMmap,
+        pkt: &mut VsockPacketRx,
+    ) -> Result<(), VsockError> {
         // Perform some generic initialization that is the same for any packet operation (e.g.
         // source, destination, credit, etc).
         self.init_pkt_hdr(&mut pkt.hdr);
-        METRICS.rx_packets_count.inc();
+        self.metrics.rx_packets_count.inc();
 
         // If forceful termination is pending, there's no point in checking for anything else.
         // It's dead, Jim.
@@ -218,7 +226,7 @@ where
             let max_len = std::cmp::min(pkt.buf_size(), self.peer_avail_credit());
 
             // Read data from the stream straight to the RX buffer, for maximum throughput.
-            match pkt.read_at_offset_from(&mut self.stream, 0, max_len) {
+            match pkt.read_at_offset_from(mem, &mut self.stream, 0, max_len) {
                 Ok(read_cnt) => {
                     if read_cnt == 0 {
                         // A 0-length read means the host stream was closed down. In that case,
@@ -238,7 +246,10 @@ where
                         // Safe to unwrap because read_cnt is no more than max_len, which is bounded
                         // by self.peer_avail_credit(), a u32 internally.
                         pkt.hdr.set_op(uapi::VSOCK_OP_RW).set_len(read_cnt);
-                        METRICS.rx_bytes_count.add(read_cnt as u64);
+                        self.metrics.rx_bytes_count.add(read_cnt as u64);
+                        // There may be more data to read, so keep `Rw` pending to stay
+                        // scheduled for another read.
+                        self.pending_rx.insert(PendingRx::Rw);
                     }
                     self.rx_cnt += Wrapping(pkt.hdr.len());
                     self.last_fwd_cnt_to_peer = self.fwd_cnt;
@@ -247,18 +258,12 @@ where
                 Err(VsockError::GuestMemoryMmap(GuestMemoryError::IOError(err)))
                     if err.kind() == ErrorKind::WouldBlock =>
                 {
-                    // This shouldn't actually happen (receiving EWOULDBLOCK after EPOLLIN), but
-                    // apparently it does, so we need to handle it gracefully.
-                    warn!(
-                        "vsock: unexpected EWOULDBLOCK while reading from backing stream: lp={}, \
-                         pp={}, err={:?}",
-                        self.local_port, self.peer_port, err
-                    );
+                    // Host stream drained: `Rw` stays cleared.
                 }
                 Err(err) => {
                     // We are not expecting any other errors when reading from the underlying
                     // stream. If any show up, we'll immediately kill this connection.
-                    METRICS.rx_read_fails.inc();
+                    self.metrics.rx_read_fails.inc();
                     error!(
                         "vsock: error reading from backing stream: lp={}, pp={}, err={:?}",
                         self.local_port, self.peer_port, err
@@ -290,12 +295,13 @@ where
     /// using them to manage the internal connection state.
     ///
     /// Returns:
-    /// always `Ok(())`: the packet has been consumed;
-    fn send_pkt(&mut self, pkt: &VsockPacketTx) -> Result<(), VsockError> {
+    /// The packet is always consumed: host-side back-pressure is buffered and unrecoverable
+    /// stream errors terminate the connection.
+    fn send_pkt(&mut self, pkt: &VsockPacketTx) {
         // Update the peer credit information.
         self.peer_buf_alloc = pkt.hdr.buf_alloc();
         self.peer_fwd_cnt = Wrapping(pkt.hdr.fwd_cnt());
-        METRICS.tx_packets_count.inc();
+        self.metrics.tx_packets_count.inc();
 
         match self.state {
             // Most frequent case: this is an established connection that needs to forward some
@@ -309,7 +315,7 @@ where
                         "vsock: dropping empty data packet from guest (lp={}, pp={}",
                         self.local_port, self.peer_port
                     );
-                    return Ok(());
+                    return;
                 }
 
                 // Unwrapping here is safe, since we just checked `pkt.buf()` above.
@@ -321,7 +327,7 @@ where
                         self.local_port, self.peer_port, err
                     );
                     self.kill();
-                    return Ok(());
+                    return;
                 }
 
                 // We might've just consumed some data. If that's the case, we might need to
@@ -394,8 +400,6 @@ where
                 );
             }
         };
-
-        Ok(())
     }
 
     /// Check if the connection has any pending packet addressed to the peer.
@@ -439,6 +443,12 @@ where
         match self.state {
             ConnState::Killed | ConnState::LocalClosed | ConnState::PeerClosed(true, _) => (),
             _ if self.need_credit_update_from_peer() => (),
+            // An `Rw` indication means the host stream is readable and its data is waiting to
+            // be delivered to the guest by `recv_pkt`, which needs a guest RX buffer. While
+            // that data is undeliverable, re-arming IN would just busy-spin the event thread
+            // on the level-triggered muxer epoll fd. IN is re-armed once `recv_pkt` clears
+            // the `Rw` (on RX-queue refill).
+            _ if self.pending_rx.contains(PendingRx::Rw) => (),
             _ => evset.insert(EventSet::IN),
         }
         evset
@@ -456,7 +466,7 @@ where
             // Data can be written to the host stream. Time to flush out the TX buffer.
             //
             if self.tx_buf.is_empty() {
-                METRICS.conn_event_fails.inc();
+                self.metrics.conn_event_fails.inc();
                 info!("vsock: connection received unexpected EPOLLOUT event");
                 return;
             }
@@ -464,7 +474,7 @@ where
                 .tx_buf
                 .flush_to(&mut self.stream)
                 .unwrap_or_else(|err| {
-                    METRICS.tx_flush_fails.inc();
+                    self.metrics.tx_flush_fails.inc();
                     warn!(
                         "vsock: error flushing TX buf for (lp={}, pp={}): {:?}",
                         self.local_port, self.peer_port, err
@@ -481,7 +491,7 @@ where
                     0
                 });
             self.fwd_cnt += wrap_usize_to_u32(flushed);
-            METRICS.tx_bytes_count.add(flushed as u64);
+            self.metrics.tx_bytes_count.add(flushed as u64);
 
             // If this connection was shutting down, but is waiting to drain the TX buffer
             // before forceful termination, the wait might be over.
@@ -508,6 +518,7 @@ where
         local_port: u32,
         peer_port: u32,
         peer_buf_alloc: u32,
+        metrics: Arc<VsockDeviceMetrics>,
     ) -> Self {
         Self {
             local_cid,
@@ -524,6 +535,7 @@ where
             last_fwd_cnt_to_peer: Wrapping(0),
             pending_rx: PendingRxSet::from(PendingRx::Response),
             expiry: None,
+            metrics,
         }
     }
 
@@ -534,6 +546,7 @@ where
         peer_cid: u64,
         local_port: u32,
         peer_port: u32,
+        metrics: Arc<VsockDeviceMetrics>,
     ) -> Self {
         Self {
             local_cid,
@@ -550,6 +563,7 @@ where
             last_fwd_cnt_to_peer: Wrapping(0),
             pending_rx: PendingRxSet::from(PendingRx::Request),
             expiry: None,
+            metrics,
         }
     }
 
@@ -581,6 +595,8 @@ where
     pub fn kill(&mut self) {
         self.state = ConnState::Killed;
         self.pending_rx.insert(PendingRx::Rst);
+        // We're sending an RST, so anything still buffered for the host is forfeit.
+        self.tx_buf.clear();
     }
 
     /// Return the connections state.
@@ -627,14 +643,14 @@ where
             Err(err) => {
                 // We don't know how to handle any other write error, so we'll send it up
                 // the call chain.
-                METRICS.tx_write_fails.inc();
+                self.metrics.tx_write_fails.inc();
                 return Err(err);
             }
         };
         // Move the "forwarded bytes" counter ahead by how much we were able to send out.
         // Safe to unwrap because the maximum value is pkt.len(), which is a u32.
         self.fwd_cnt += written;
-        METRICS.tx_bytes_count.add(written as u64);
+        self.metrics.tx_bytes_count.add(written as u64);
 
         // If we couldn't write the whole slice, we'll need to push the remaining data to our
         // buffer.
@@ -857,6 +873,9 @@ mod tests {
 
         fn new(conn_state: ConnState) -> Self {
             let vsock_test_ctx = TestContext::new();
+            // Extract the metrics instance from the test backend to supply to connection
+            // builders
+            let metrics = vsock_test_ctx.device.backend.metrics.clone();
             let mut handler_ctx = vsock_test_ctx.create_event_handler_context();
             let stream = TestStream::new();
             let mut rx_pkt = VsockPacketRx::new().unwrap();
@@ -881,9 +900,15 @@ mod tests {
                     LOCAL_PORT,
                     PEER_PORT,
                     PEER_BUF_ALLOC,
+                    metrics.clone(),
                 ),
                 ConnState::LocalInit => VsockConnection::<TestStream>::new_local_init(
-                    stream, LOCAL_CID, PEER_CID, LOCAL_PORT, PEER_PORT,
+                    stream,
+                    LOCAL_CID,
+                    PEER_CID,
+                    LOCAL_PORT,
+                    PEER_PORT,
+                    metrics.clone(),
                 ),
                 ConnState::Established => {
                     let mut conn = VsockConnection::<TestStream>::new_peer_init(
@@ -893,9 +918,10 @@ mod tests {
                         LOCAL_PORT,
                         PEER_PORT,
                         PEER_BUF_ALLOC,
+                        metrics.clone(),
                     );
                     assert!(conn.has_pending_rx());
-                    conn.recv_pkt(&mut rx_pkt).unwrap();
+                    conn.recv_pkt(&vsock_test_ctx.mem, &mut rx_pkt).unwrap();
                     assert_eq!(rx_pkt.hdr.op(), uapi::VSOCK_OP_RESPONSE);
                     conn
                 }
@@ -922,11 +948,13 @@ mod tests {
         }
 
         fn send(&mut self) {
-            self.conn.send_pkt(&self.tx_pkt).unwrap();
+            self.conn.send_pkt(&self.tx_pkt);
         }
 
         fn recv(&mut self) {
-            self.conn.recv_pkt(&mut self.rx_pkt).unwrap();
+            self.conn
+                .recv_pkt(&self._vsock_test_ctx.mem, &mut self.rx_pkt)
+                .unwrap();
         }
 
         fn notify_epollin(&mut self) {
@@ -949,7 +977,12 @@ mod tests {
 
             let len = data.len();
             self.rx_pkt
-                .read_at_offset_from(&mut data, 0, len.try_into().unwrap())
+                .read_at_offset_from(
+                    &self._vsock_test_ctx.mem,
+                    &mut data,
+                    0,
+                    len.try_into().unwrap(),
+                )
                 .unwrap();
             &self.tx_pkt
         }
@@ -1024,7 +1057,7 @@ mod tests {
 
         // There's no more data in the stream, so `recv_pkt` should yield `VsockError::NoData`.
         // match ctx.conn.recv_pkt(&mut ctx.tx_pkt) {
-        match ctx.conn.recv_pkt(&mut ctx.rx_pkt) {
+        match ctx.conn.recv_pkt(&ctx._vsock_test_ctx.mem, &mut ctx.rx_pkt) {
             Err(VsockError::NoData) => (),
             other => panic!("{:?}", other),
         }
@@ -1034,6 +1067,136 @@ mod tests {
         ctx.notify_epollin();
         ctx.recv();
         assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RST);
+    }
+
+    #[test]
+    fn test_polled_evset_drops_in_while_rw_pending() {
+        // Regression test for the guest-RX-starvation busy-spin.
+        // An Established connection with an undeliverable RW indication (host wrote data,
+        // guest has not provided RX buffers) must NOT keep advertising EPOLLIN, or the
+        // level-triggered muxer epoll fd busy-spins the event thread. IN must be re-armed
+        // once the guest posts an RX buffer and the pending packet is delivered.
+        let mut ctx = CsmTestContext::new_established();
+        // Fresh Established connection is interested in IN.
+        assert!(ctx.conn.get_polled_evset().contains(EventSet::IN));
+
+        ctx.set_stream(TestStream::new_with_read_buf(&[1, 2, 3, 4]));
+        ctx.notify_epollin(); // sets PendingRx::Rw
+        // With an undeliverable Rw queued, IN must be suppressed.
+        assert!(!ctx.conn.get_polled_evset().contains(EventSet::IN));
+
+        // The guest posts an RX buffer: the packet is delivered, but `Rw` stays pending for
+        // another read, so IN remains suppressed.
+        ctx.recv();
+        assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RW);
+        assert!(ctx.conn.has_pending_rx());
+        assert!(!ctx.conn.get_polled_evset().contains(EventSet::IN));
+
+        // Once the stream drains (read returns `WouldBlock`), `Rw` is cleared and IN re-armed.
+        ctx.conn
+            .recv_pkt(&ctx._vsock_test_ctx.mem, &mut ctx.rx_pkt)
+            .unwrap_err();
+        assert!(!ctx.conn.has_pending_rx());
+        assert!(ctx.conn.get_polled_evset().contains(EventSet::IN));
+    }
+
+    #[test]
+    fn test_rx_drains_multiple_packets_per_notification() {
+        // A single EPOLLIN notification must drain the whole host stream: `recv_pkt`
+        // keeps yielding RW packets across calls until a read would block.
+        let mut ctx = CsmTestContext::new_established();
+        let pkt_buf_size = ctx.rx_pkt.buf_size() as usize;
+        // More than one packet's worth of data, so draining needs several reads.
+        let data = vec![0xab_u8; pkt_buf_size + 1];
+        ctx.set_stream(TestStream::new_with_read_buf(&data));
+
+        // A single notification schedules the connection.
+        ctx.notify_epollin();
+
+        // First read fills a whole packet; `Rw` stays pending for the rest.
+        ctx.recv();
+        assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RW);
+        assert_eq!(ctx.rx_pkt.hdr.len() as usize, pkt_buf_size);
+        assert!(ctx.conn.has_pending_rx());
+
+        // Second read drains the remaining byte, without another notification.
+        ctx.recv();
+        assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RW);
+        assert_eq!(ctx.rx_pkt.hdr.len() as usize, 1);
+        assert!(ctx.conn.has_pending_rx());
+
+        // Stream now empty: the next read would block, clearing `Rw` and re-arming IN.
+        ctx.conn
+            .recv_pkt(&ctx._vsock_test_ctx.mem, &mut ctx.rx_pkt)
+            .unwrap_err();
+        assert!(!ctx.conn.has_pending_rx());
+        assert!(ctx.conn.get_polled_evset().contains(EventSet::IN));
+    }
+
+    #[test]
+    fn test_polled_evset_drops_in_on_host_eof() {
+        // Same as `test_polled_evset_drops_in_while_rw_pending`, but the host closed its
+        // end (EOF) instead of writing data. The resulting undeliverable RW indication must
+        // still suppress EPOLLIN so the muxer epoll fd does not busy-spin the event thread.
+        let mut ctx = CsmTestContext::new_established();
+        assert!(ctx.conn.get_polled_evset().contains(EventSet::IN));
+
+        let mut stream = TestStream::new();
+        stream.read_state = StreamState::Closed;
+        ctx.set_stream(stream);
+        ctx.notify_epollin(); // sets PendingRx::Rw
+        assert!(!ctx.conn.get_polled_evset().contains(EventSet::IN));
+    }
+
+    #[test]
+    fn test_polled_evset_drops_out_when_killed() {
+        // A killed connection must not keep asking for EPOLLOUT: a peer-closed fd is
+        // writable forever while every write fails, which busy-spins the event thread.
+        let mut ctx = CsmTestContext::new_established();
+
+        // Buffer some guest data by making the host stream refuse writes.
+        let mut stream = TestStream::new();
+        stream.write_state = StreamState::WouldBlock;
+        ctx.set_stream(stream);
+        ctx.init_data_tx_pkt(&[1, 2, 3, 4]);
+        ctx.send();
+        assert!(ctx.conn.get_polled_evset().contains(EventSet::OUT));
+
+        // The host end goes away: flushing fails and kills the connection.
+        let mut stream = TestStream::new();
+        stream.write_state = StreamState::Closed;
+        ctx.set_stream(stream);
+        ctx.notify_epollout();
+        assert_eq!(ctx.conn.state, ConnState::Killed);
+
+        // Wanting no events is what makes the muxer drop the listener.
+        assert!(ctx.conn.tx_buf.is_empty());
+        assert!(ctx.conn.get_polled_evset().is_empty());
+    }
+
+    #[test]
+    fn test_polled_evset_keeps_out_while_flushable() {
+        // Only a kill forfeits the buffer. `LocalClosed` still drains: a 0-length read
+        // only means the host shut down its write side. `PeerClosed(true, true)` drains
+        // too, and sends its RST once done.
+        for state in [
+            ConnState::Established,
+            ConnState::LocalClosed,
+            ConnState::PeerClosed(true, true),
+        ] {
+            let mut ctx = CsmTestContext::new_established();
+            let mut stream = TestStream::new();
+            stream.write_state = StreamState::WouldBlock;
+            ctx.set_stream(stream);
+            ctx.init_data_tx_pkt(&[1, 2, 3, 4]);
+            ctx.send();
+
+            ctx.conn.state = state;
+            assert!(
+                ctx.conn.get_polled_evset().contains(EventSet::OUT),
+                "OUT must stay armed in {state:?}"
+            );
+        }
     }
 
     #[test]

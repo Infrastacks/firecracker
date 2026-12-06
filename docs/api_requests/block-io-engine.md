@@ -62,7 +62,8 @@ suggestive error message.
 ## Performance considerations
 
 The performance is strictly tied to the host kernel version. The gathered data
-may not be relevant for modified/newer kernels than 5.10.
+may not be relevant for kernels other than 5.10. Newer supported host kernels
+(6.1, 6.18) may exhibit different performance characteristics.
 
 ### Device creation
 
@@ -106,6 +107,22 @@ our NVME experiments, io_uring will always bring performance improvements
 
 It is recommended that users perform some tests with examples of expected
 workloads and measure the efficiency as (IOPS/CPU load).
+
+## Known limitations
+
+Before reporting a reset of a device that uses the `Async` engine as complete,
+Firecracker waits for every operation that is still in flight, because the
+kernel may write into the guest's buffers at any point until an operation has
+completed, and there is no way to stop it. The wait happens while the guest's
+write to the device status is being handled, so the guest cannot observe the
+reset as complete before then.
+
+The wait is retried when a signal interrupts it, and it has no time limit: if
+the backing file stops completing requests, the vCPU that resets the device
+stays blocked until it does. If the wait fails for any other reason, Firecracker
+stops rather than complete the reset with operations still in flight. Whether
+the wait should be bounded is tracked in
+[#6281](https://github.com/firecracker-microvm/firecracker/issues/6281).
 
 ## Developer preview status
 
@@ -151,6 +168,7 @@ inherited by the io_uring workers.
 
 We plan on marking the Async engine as production ready once an LTS linux kernel
 including mitigations for the aforementioned mitigations is released and support
-for it is added in Firecracker.
+for it is added in Firecracker. The device reset behaviour described above needs
+resolving as well.
 
 Read more about Firecracker's [kernel support policy](../kernel-policy.md).

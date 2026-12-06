@@ -1,33 +1,33 @@
 // Copyright 2025 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::ops::Deref;
 use std::os::fd::AsRawFd;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use kvm_bindings::{KVM_MEM_READONLY, kvm_userspace_memory_region};
 use serde::{Deserialize, Serialize};
 use vm_allocator::{AllocPolicy, RangeInclusive};
-use vm_memory::mmap::{MmapRegionBuilder, MmapRegionError};
-use vm_memory::{GuestAddress, GuestMemoryError};
+use vm_memory::GuestMemoryError;
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::devices::virtio::ActivateError;
 use crate::devices::virtio::device::{ActiveState, DeviceState, VirtioDevice, VirtioDeviceType};
 use crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1;
 use crate::devices::virtio::pmem::PMEM_QUEUE_SIZE;
-use crate::devices::virtio::pmem::metrics::{PmemMetrics, PmemMetricsPerDevice};
-use crate::devices::virtio::queue::{DescriptorChain, InvalidAvailIdx, Queue, QueueError};
+use crate::devices::virtio::pmem::metrics::{METRICS, PmemMetrics};
+use crate::devices::virtio::queue::{
+    DescriptorChain, InvalidAvailIdx, Queue, QueueConfig, QueueError,
+};
 use crate::devices::virtio::transport::{VirtioInterrupt, VirtioInterruptType};
-use crate::impl_device_type;
-use crate::logger::{IncMetric, error, info};
+use crate::logger::{IncMetric, error, info, warn};
 use crate::rate_limiter::{BucketUpdate, RateLimiter, TokenType};
-use crate::utils::{align_up, u64_to_usize};
-use crate::vmm_config::RateLimiterConfig;
+use crate::utils::u64_to_usize;
 use crate::vmm_config::pmem::PmemConfig;
-use crate::vstate::memory::{ByteValued, Bytes, GuestMemoryMmap, GuestMmapRegion};
+use crate::vstate::memory::{ByteValued, Bytes, GuestMemoryMmap};
 use crate::vstate::vm::{KvmVm, VmError};
+use crate::{align_up, impl_device_type};
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum PmemError {
@@ -41,6 +41,8 @@ pub enum PmemError {
     BackingFile(std::io::Error),
     /// Error backing file size is 0
     BackingFileZeroSize,
+    /// Restored pmem size {0} does not match backing file mapping size {1}
+    RestoredSizeMismatch(u64, u64),
     /// Error with EventFd: {0}
     EventFd(std::io::Error),
     /// Unexpected read-only descriptor
@@ -61,8 +63,6 @@ pub enum PmemError {
     Queue(#[from] QueueError),
     /// Error during obtaining the descriptor from the queue: {0}
     QueuePop(#[from] InvalidAvailIdx),
-    /// Error creating rate limiter: {0}
-    RateLimiter(std::io::Error),
 }
 
 const VIRTIO_PMEM_REQ_TYPE_FLUSH: u32 = 0;
@@ -187,7 +187,7 @@ impl PmemMmap {
             .open(path)
             .map_err(PmemError::BackingFile)?;
         let file_len = file.metadata().unwrap().len();
-        if (file_len == 0) {
+        if file_len == 0 {
             return Err(PmemError::BackingFileZeroSize);
         }
 
@@ -196,8 +196,8 @@ impl PmemMmap {
             prot |= libc::PROT_WRITE;
         }
 
-        let mmap_len = align_up(file_len, Self::ALIGNMENT);
-        let mmap_ptr = if (mmap_len == file_len) {
+        let mmap_len = align_up!(file_len, Self::ALIGNMENT);
+        let mmap_ptr = if mmap_len == file_len {
             // SAFETY: We are calling the system call with valid arguments and checking the returned
             // value
             unsafe {
@@ -316,7 +316,12 @@ impl Pmem {
         let mmap = PmemMmap::new(&config.path_on_host, config.read_only)?;
 
         let guest_region = match config_space {
-            Some(cs) => GuestPmemRegion::from_state(vm.clone(), cs),
+            Some(cs) => {
+                if cs.size != mmap.mmap_len {
+                    return Err(PmemError::RestoredSizeMismatch(cs.size, mmap.mmap_len));
+                }
+                GuestPmemRegion::from_state(vm.clone(), cs)
+            }
             None => GuestPmemRegion::new(vm.clone(), mmap.mmap_len)?,
         };
 
@@ -327,12 +332,17 @@ impl Pmem {
             0
         };
         let kvm_mem_slot = KvmMemSlot::new(vm, cs.start, cs.size, mmap.mmap_ptr, flags)?;
+        let metrics = Arc::clone(
+            METRICS
+                .write()
+                .unwrap()
+                .entry(config.id.clone())
+                .or_insert_with(|| Arc::new(PmemMetrics::default())),
+        );
 
         let rate_limiter = config
             .rate_limiter
-            .map(RateLimiterConfig::try_into)
-            .transpose()
-            .map_err(PmemError::RateLimiter)?
+            .map(RateLimiter::from)
             .unwrap_or_default();
 
         Ok(Self {
@@ -343,7 +353,7 @@ impl Pmem {
             queues,
             queue_events: vec![EventFd::new(libc::EFD_NONBLOCK).map_err(PmemError::EventFd)?],
             guest_region,
-            metrics: PmemMetricsPerDevice::alloc(config.id.clone()),
+            metrics,
             rate_limiter,
             config,
             mmap,
@@ -529,16 +539,20 @@ impl VirtioDevice for Pmem {
         self.acked_features = acked_features;
     }
 
-    fn queues(&self) -> &[Queue] {
-        &self.queues
+    fn num_queues(&self) -> usize {
+        self.queues.len()
     }
 
-    fn queues_mut(&mut self) -> &mut [Queue] {
-        &mut self.queues
+    fn queue_config(&self, index: usize) -> Option<&QueueConfig> {
+        self.queues.get(index).map(|queue| &queue.config)
     }
 
-    fn queue_events(&self) -> &[EventFd] {
-        &self.queue_events
+    fn queue_config_mut(&mut self, index: usize) -> Option<&mut QueueConfig> {
+        self.queues.get_mut(index).map(|queue| &mut queue.config)
+    }
+
+    fn queue_event(&self, index: usize) -> Option<&EventFd> {
+        self.queue_events.get(index)
     }
 
     fn interrupt_trigger(&self) -> &dyn VirtioInterrupt {
@@ -549,28 +563,26 @@ impl VirtioDevice for Pmem {
             .deref()
     }
 
-    fn read_config(&self, offset: u64, data: &mut [u8]) {
-        if let Some(config_space_bytes) = self
-            .guest_region
-            .config_space
-            .as_slice()
-            .get(u64_to_usize(offset)..)
-        {
-            let len = config_space_bytes.len().min(data.len());
-            data[..len].copy_from_slice(&config_space_bytes[..len]);
-        } else {
-            error!("Failed to read config space");
-            self.metrics.cfg_fails.inc();
-        }
+    fn config_as_bytes(&self) -> &[u8] {
+        self.guest_region.config_space.as_slice()
     }
 
-    fn write_config(&mut self, _offset: u64, _data: &[u8]) {}
+    fn write_config(&mut self, offset: u64, data: &[u8]) {
+        self.metrics.cfg_fails.inc();
+        warn!(
+            "virtio-pmem: guest driver attempted to write device config (offset={:#x}, len={:#x})",
+            offset,
+            data.len()
+        );
+    }
 
     fn activate(
         &mut self,
         mem: GuestMemoryMmap,
         interrupt: Arc<dyn VirtioInterrupt>,
     ) -> Result<(), ActivateError> {
+        assert!(!self.is_activated());
+
         for q in self.queues.iter_mut() {
             q.initialize(&mem)
                 .map_err(ActivateError::QueueMemoryError)?;
@@ -588,22 +600,60 @@ impl VirtioDevice for Pmem {
         self.device_state.is_activated()
     }
 
+    fn deactivate(&mut self) {
+        self.device_state = DeviceState::Inactive;
+    }
+
+    fn _reset(&mut self) -> bool {
+        true
+    }
+
+    fn reset_queues(&mut self) {
+        self.queues.iter_mut().for_each(Queue::reset);
+    }
+
+    fn commit_dirty(&self) {
+        for queue in &self.queues {
+            queue.commit_dirty();
+        }
+    }
+
     fn kick(&mut self) {
         if self.is_activated() {
             info!("kick pmem {}.", self.config.id);
-            self.handle_queue();
+            if let Err(err) = self.handle_queue() {
+                error!("pmem: Failed to process queue: {err}");
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use vm_memory::GuestAddress;
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
     use crate::arch::Kvm;
     use crate::devices::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
     use crate::devices::virtio::test_utils::{VirtQueue, default_interrupt, default_mem};
+
+    #[test]
+    fn test_queue_accessors() {
+        let kvm = Kvm::new(vec![]).unwrap();
+        let vm = Arc::new(KvmVm::new(kvm).unwrap());
+        let backing_file = TempFile::new().unwrap();
+        backing_file.as_file().set_len(0x20_0000).unwrap();
+        let config = PmemConfig {
+            id: "1".into(),
+            path_on_host: backing_file.as_path().to_str().unwrap().to_string(),
+            root_device: true,
+            read_only: false,
+            ..Default::default()
+        };
+        let mut pmem = Pmem::new(vm, config).unwrap();
+        crate::devices::virtio::test_utils::check_queue_accessors(&mut pmem);
+    }
 
     #[test]
     fn test_from_config() {
@@ -636,7 +686,7 @@ mod tests {
             PmemError::BackingFileZeroSize,
         ));
 
-        dummy_file.as_file().set_len(0x20_0000);
+        dummy_file.as_file().set_len(0x20_0000).unwrap();
         let config = PmemConfig {
             id: "1".into(),
             path_on_host: dummy_path,
@@ -653,7 +703,7 @@ mod tests {
         let vm = Arc::new(KvmVm::new(kvm).unwrap());
 
         let dummy_file = TempFile::new().unwrap();
-        dummy_file.as_file().set_len(0x20_0000);
+        dummy_file.as_file().set_len(0x20_0000).unwrap();
         let dummy_path = dummy_file.as_path().to_str().unwrap().to_string();
         let config = PmemConfig {
             id: "1".into(),

@@ -8,6 +8,13 @@ from subprocess import TimeoutExpired
 
 import pytest
 
+from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel, pin_pci
+from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
+
+# KVM-only: enclaves have no paused/resume lifecycle - the NE start ioctl
+# leaves the VM Running (see nitro_enclave/enclave_builder.rs).
+pytestmark = pin_vm_backend(VM_BACKEND_KVM)
+
 
 def verify_net_emulation_paused(metrics):
     """Verify net emulation is paused based on provided metrics."""
@@ -28,11 +35,12 @@ def verify_net_emulation_paused(metrics):
     print(net_metrics)
 
 
-def test_pause_resume(uvm_nano):
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_pause_resume(uvm_configured):
     """
     Test scenario: boot/pause/resume.
     """
-    microvm = uvm_nano
+    microvm = uvm_configured
     microvm.add_net_iface()
 
     # Pausing the microVM before being started is not allowed.
@@ -78,11 +86,12 @@ def test_pause_resume(uvm_nano):
     microvm.kill()
 
 
-def test_describe_instance(uvm_nano):
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_describe_instance(uvm_configured):
     """
     Test scenario: DescribeInstance different states.
     """
-    microvm = uvm_nano
+    microvm = uvm_configured
 
     # Check MicroVM state is "Not started"
     response = microvm.api.describe.get()
@@ -112,11 +121,11 @@ def test_describe_instance(uvm_nano):
     microvm.kill()
 
 
-def test_pause_resume_preboot(uvm_nano):
+def test_pause_resume_preboot(uvm_configured):
     """
     Test pause/resume operations are not allowed pre-boot.
     """
-    basevm = uvm_nano
+    basevm = uvm_configured
 
     expected_err = "not supported before starting the microVM"
 
@@ -132,20 +141,26 @@ def test_pause_resume_preboot(uvm_nano):
 @pytest.mark.skipif(
     platform.machine() != "x86_64", reason="Only x86_64 supports pvclocks."
 )
-def test_kvmclock_ctrl(uvm_plain_any):
+# The transport plays no part in what is asserted: RCU stalls across vCPU pause/resume.
+@pin_pci(True)
+def test_kvmclock_ctrl(uvm):
     """
     Test that pausing vCPUs does not trigger a soft lock-up
     """
 
-    microvm = uvm_plain_any
+    microvm = uvm
+    # Before 5.13 the guest watchdog can report a false soft lockup on resume:
+    # watchdog_timer_fn() reads the touch timestamp, then get_timestamp() ->
+    # sched_clock() -> a pvclock read consumes PVCLOCK_GUEST_STOPPED before
+    # kvm_check_and_clear_guest_paused() sees it (fixed by 9bf3bc949f8a and
+    # 0f90b88dbcd1, first released in 5.13). 6.1 and 6.18 need KVM_KVMCLOCK_CTRL
+    # just the same but cannot hit the race, so they still cover the ioctl.
+    if microvm.guest_kernel_version < (5, 13):
+        pytest.skip("pre-5.13 guest watchdog false-positives on pause/resume")
+
     microvm.help.enable_console()
     microvm.spawn()
-
-    # With 2 vCPUs under certain conditions soft lockup warnings can rarely be in dmesg causing this test to fail.
-    # Example of the warning: `watchdog: BUG: soft lockup - CPU#0 stuck for (x)s! [(udev-worker):758]`
-    # With 1 vCPU this intermittent issue doesn't occur. If the KVM_CLOCK_CTRL IOCTL is not made
-    # the test will fail with 1 vCPU, so we can assert the call to the IOCTL is made.
-    microvm.basic_config(vcpu_count=1)
+    microvm.basic_config()
     microvm.add_net_iface()
     microvm.start()
 

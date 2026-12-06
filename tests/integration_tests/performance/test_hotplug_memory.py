@@ -11,13 +11,18 @@ run on an ag=1 host due to the use of HugePages.
 import pytest
 from tenacity import Retrying, retry_if_exception_type, stop_after_delay, wait_fixed
 
+from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
 from framework.guest_stats import MeminfoGuest
-from framework.microvm import HugePagesConfig, SnapshotType
+from framework.microvm import SnapshotType
 from framework.properties import global_props
-from framework.utils import get_resident_memory, supports_hugetlbfs_discard
+from framework.utils import get_resident_memory, make_guest_dirty_memory
+from framework.utils_hugepages import HugePagesConfig, supports_hugetlbfs_discard
+from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
 MEMHP_BOOTARGS = "console=ttyS0 reboot=k panic=1 memhp_default_state=online_movable"
 DEFAULT_CONFIG = {"total_size_mib": 1024, "slot_size_mib": 128, "block_size_mib": 2}
+
+pytestmark = pin_guest_kernel(GUEST_KERNEL_DEFAULT)
 
 
 def uvm_booted_memhp(
@@ -65,7 +70,7 @@ def uvm_booted_memhp(
 
 
 def uvm_resumed_memhp(
-    uvm_plain,
+    uvm,
     rootfs,
     microvm_factory,
     vhost_user,
@@ -77,10 +82,10 @@ def uvm_resumed_memhp(
     """Restores a VM with the given memory hotplugging config after booting and snapshotting"""
     if vhost_user:
         pytest.skip("vhost-user doesn't support snapshot/restore")
-    if huge_pages and huge_pages != HugePagesConfig.NONE and not uffd_handler:
+    if huge_pages == HugePagesConfig.HUGETLBFS_2MB and not uffd_handler:
         pytest.skip("Hugepages requires a UFFD handler")
     uvm = uvm_booted_memhp(
-        uvm_plain,
+        uvm,
         rootfs,
         microvm_factory,
         vhost_user,
@@ -99,6 +104,7 @@ def uvm_resumed_memhp(
 @pytest.fixture(
     params=[
         (uvm_booted_memhp, False, HugePagesConfig.NONE, None, None),
+        (uvm_booted_memhp, False, HugePagesConfig.TRANSPARENT, None, None),
         (uvm_booted_memhp, False, HugePagesConfig.HUGETLBFS_2MB, None, None),
         (uvm_booted_memhp, True, HugePagesConfig.NONE, None, None),
         (uvm_resumed_memhp, False, HugePagesConfig.NONE, None, SnapshotType.FULL),
@@ -109,6 +115,13 @@ def uvm_resumed_memhp(
             HugePagesConfig.NONE,
             None,
             SnapshotType.DIFF_MINCORE,
+        ),
+        (
+            uvm_resumed_memhp,
+            False,
+            HugePagesConfig.TRANSPARENT,
+            None,
+            SnapshotType.FULL,
         ),
         (
             uvm_resumed_memhp,
@@ -127,20 +140,22 @@ def uvm_resumed_memhp(
     ],
     ids=[
         "booted",
+        "booted-thp",
         "booted-huge-pages",
         "booted-vhost-user",
         "resumed",
         "resumed-diff",
         "resumed-mincore",
+        "resumed-thp",
         "resumed-uffd",
         "resumed-uffd-huge-pages",
     ],
 )
-def uvm_any_memhp(request, uvm_plain, rootfs, microvm_factory):
+def uvm_any_memhp(request, uvm, rootfs, microvm_factory):
     """Fixture that yields a booted or resumed VM with memory hotplugging"""
     ctor, vhost_user, huge_pages, uffd_handler, snapshot_type = request.param
     yield ctor(
-        uvm_plain,
+        uvm,
         rootfs,
         microvm_factory,
         vhost_user,
@@ -199,18 +214,12 @@ def check_memory_usable(uvm):
     # try to allocate 95% of available memory
     amount_mib = int(mem_available * 95 / 100)
 
-    _ = uvm.ssh.check_output(f"/usr/local/bin/fillmem {amount_mib}", timeout=30)
-    # verify the allocation was successful
-    _ = uvm.ssh.check_output("cat /tmp/fillmem_output.txt | grep successful")
+    make_guest_dirty_memory(uvm.ssh, amount_mib)
 
 
-def check_hotplug(uvm, requested_size_mib):
+def check_hotplug(uvm, requested_size_mib, base_mib):
     """Verifies memory can be hot(un)plugged"""
     meminfo = MeminfoGuest(uvm)
-    mem_total_fixed = (
-        meminfo.get().mem_total.mib()
-        - uvm.api.memory_hotplug.get().json()["plugged_size_mib"]
-    )
     uvm.hotplug_memory(requested_size_mib)
 
     # verify guest driver received the request
@@ -230,15 +239,15 @@ def check_hotplug(uvm, requested_size_mib):
         with attempt:
             # verify guest driver executed the request
             mem_total_after = meminfo.get().mem_total.mib()
-            assert mem_total_after == mem_total_fixed + requested_size_mib
+            assert mem_total_after == base_mib + requested_size_mib
 
 
-def check_hotunplug(uvm, requested_size_mib):
+def check_hotunplug(uvm, requested_size_mib, base_mib):
     """Verifies memory can be hotunplugged and gets released"""
 
     rss_before = get_resident_memory(uvm.ps)
 
-    check_hotplug(uvm, requested_size_mib)
+    check_hotplug(uvm, requested_size_mib, base_mib)
 
     rss_after = get_resident_memory(uvm.ps)
 
@@ -249,25 +258,68 @@ def check_hotunplug(uvm, requested_size_mib):
         assert rss_after < rss_before, "RSS didn't decrease"
 
 
+def writable_anon_vmas(uvm, min_size):
+    """Address ranges of writable anonymous VMAs of at least `min_size` bytes in the VMM process"""
+    ranges = set()
+    # /proc/<pid>/maps lists host virtual addresses, so we can't find the guest region by its guest
+    # physical address; callers diff this set across a plug/unplug cycle instead.
+    with open(f"/proc/{uvm.firecracker_pid}/maps", encoding="utf-8") as f:
+        for line in f:
+            fields = line.split()
+            addr_range, perms = fields[0], fields[1]
+            pathname = fields[5] if len(fields) >= 6 else ""
+            if perms != "rw-p" or pathname:
+                continue
+            start, end = (int(x, 16) for x in addr_range.split("-"))
+            if end - start >= min_size:
+                ranges.add(addr_range)
+    return ranges
+
+
+@pin_vm_backend(VM_BACKEND_KVM)
 def test_virtio_mem_hotplug_hotunplug(uvm_any_memhp):
     """
     Check that memory can be hotplugged into the VM.
     """
     uvm = uvm_any_memhp
     check_device_detected(uvm)
+    base_mib = MeminfoGuest(uvm).get().mem_total.mib()
 
-    check_hotplug(uvm, 1024)
+    check_hotplug(uvm, 1024, base_mib)
     check_memory_usable(uvm)
 
-    check_hotunplug(uvm, 0)
+    check_hotunplug(uvm, 0, base_mib)
 
     # Check it works again
-    check_hotplug(uvm, 1024)
+    check_hotplug(uvm, 1024, base_mib)
     check_memory_usable(uvm)
 
     validate_metrics(uvm)
 
 
+@pin_vm_backend(VM_BACKEND_KVM)
+def test_unplug_keeps_region_protected(uvm_any_memhp):
+    """
+    Check that a plug/unplug cycle leaves unplugged memory PROT_NONE, not writable anonymous.
+    """
+    uvm = uvm_any_memhp
+    total_mib = uvm.api.memory_hotplug.get().json()["total_size_mib"]
+    slot_bytes = uvm.api.memory_hotplug.get().json()["slot_size_mib"] << 20
+
+    before = writable_anon_vmas(uvm, slot_bytes)
+    uvm.hotplug_memory(total_mib)
+    uvm.hotplug_memory(0)
+    after = writable_anon_vmas(uvm, slot_bytes)
+
+    assert after <= before, (
+        f"plug/unplug left new writable anonymous mapping(s): {after - before}; "
+        "PROT_NONE was not restored on unplugged slots"
+    )
+
+    validate_metrics(uvm)
+
+
+@pin_vm_backend(VM_BACKEND_KVM)
 @pytest.mark.parametrize(
     "memhp_config",
     [
@@ -278,22 +330,23 @@ def test_virtio_mem_hotplug_hotunplug(uvm_any_memhp):
     ],
     ids=["all_different", "slot_sized_block", "single_slot", "single_block"],
 )
-def test_virtio_mem_configs(uvm_plain, memhp_config):
+def test_virtio_mem_configs(uvm, memhp_config):
     """
     Check that the virtio mem device is working as expected for different configs
     """
-    uvm = uvm_booted_memhp(uvm_plain, None, None, False, memhp_config, None, None, None)
+    uvm = uvm_booted_memhp(uvm, None, None, False, memhp_config, None, None, None)
     if not uvm.pci_enabled:
         pytest.skip(
             "Skip tests on MMIO transport to save time as we don't expect any difference."
         )
 
     check_device_detected(uvm)
+    base_mib = MeminfoGuest(uvm).get().mem_total.mib()
 
     for size in range(
         0, memhp_config["total_size_mib"] + 1, memhp_config["block_size_mib"]
     ):
-        check_hotplug(uvm, size)
+        check_hotplug(uvm, size, base_mib)
 
     check_memory_usable(uvm)
 
@@ -302,21 +355,22 @@ def test_virtio_mem_configs(uvm_plain, memhp_config):
         -1,
         -memhp_config["block_size_mib"],
     ):
-        check_hotunplug(uvm, size)
+        check_hotunplug(uvm, size, base_mib)
 
     validate_metrics(uvm)
 
 
-def test_snapshot_restore_persistence(uvm_plain, microvm_factory, snapshot_type):
+@pin_vm_backend(VM_BACKEND_KVM)
+def test_snapshot_restore_persistence(uvm, microvm_factory, snapshot_type):
     """
     Check that hotplugged memory is persisted across snapshot/restore.
     """
-    if not uvm_plain.pci_enabled:
+    if not uvm.pci_enabled:
         pytest.skip(
             "Skip tests on MMIO transport to save time as we don't expect any difference."
         )
     uvm = uvm_booted_memhp(
-        uvm_plain,
+        uvm,
         None,
         microvm_factory,
         False,
@@ -347,17 +401,18 @@ def test_snapshot_restore_persistence(uvm_plain, microvm_factory, snapshot_type)
     validate_metrics(restored_vm)
 
 
-def test_snapshot_restore_incremental(uvm_plain, microvm_factory, snapshot_type):
+@pin_vm_backend(VM_BACKEND_KVM)
+def test_snapshot_restore_incremental(uvm, microvm_factory, snapshot_type):
     """
     Check that hotplugged memory is persisted across snapshot/restore.
     """
-    if not uvm_plain.pci_enabled:
+    if not uvm.pci_enabled:
         pytest.skip(
             "Skip tests on MMIO transport to save time as we don't expect any difference."
         )
 
     uvm = uvm_booted_memhp(
-        uvm_plain,
+        uvm,
         None,
         microvm_factory,
         False,
@@ -379,7 +434,7 @@ def test_snapshot_restore_incremental(uvm_plain, microvm_factory, snapshot_type)
     hp_mem_pages_per_cycle = hp_mem_mib_per_cycle * guest_pages_per_mib
 
     checksums = []
-    for i, uvm in enumerate(
+    for i, vm in enumerate(
         microvm_factory.build_n_from_snapshot(
             snapshot,
             hotplug_count + 1,
@@ -387,11 +442,11 @@ def test_snapshot_restore_incremental(uvm_plain, microvm_factory, snapshot_type)
             use_snapshot_editor=True,
         )
     ):
-        uvm.memory_monitor = None
+        vm.memory_monitor = None
 
         # check checksums of previous cycles
         for j in range(i):
-            _, checksum, _ = uvm.ssh.check_output(f"sha256sum /dev/shm/mem_hp_test_{j}")
+            _, checksum, _ = vm.ssh.check_output(f"sha256sum /dev/shm/mem_hp_test_{j}")
             assert checksum == checksums[j], f"Checksums didn't match for i={i} j={j}"
 
         # we run hotplug_count+1 uvms to check all the checksums at the end
@@ -399,18 +454,18 @@ def test_snapshot_restore_incremental(uvm_plain, microvm_factory, snapshot_type)
             continue
 
         total_hp_mem_mib = hp_mem_mib_per_cycle * (i + 1)
-        uvm.hotplug_memory(total_hp_mem_mib)
+        vm.hotplug_memory(total_hp_mem_mib)
 
         # Increase /dev/shm size as it defaults to half of the boot memory
-        uvm.ssh.check_output(
+        vm.ssh.check_output(
             f"mount -o remount,size={total_hp_mem_mib}M -t tmpfs tmpfs /dev/shm"
         )
 
-        uvm.ssh.check_output(
+        vm.ssh.check_output(
             f"dd if=/dev/urandom of=/dev/shm/mem_hp_test_{i} bs=1M count={hp_mem_mib_per_cycle}"
         )
 
-        _, checksum, _ = uvm.ssh.check_output(f"sha256sum /dev/shm/mem_hp_test_{i}")
+        _, checksum, _ = vm.ssh.check_output(f"sha256sum /dev/shm/mem_hp_test_{i}")
         checksums.append(checksum)
 
         # dirty a page in the middle of the hotplugged memory to verify differential snapshots
@@ -418,12 +473,12 @@ def test_snapshot_restore_incremental(uvm_plain, microvm_factory, snapshot_type)
         # one we're going to write to avoid issues like #5696.
         file_to_dirty = i // 2
         page_to_dirty = hp_mem_pages_per_cycle // 2
-        uvm.ssh.check_output(
+        vm.ssh.check_output(
             f"dd if=/dev/shm/mem_hp_test_{file_to_dirty} of=/dev/shm/mem_hp_test_{file_to_dirty} "
             f"bs=4K count=1 skip={page_to_dirty} seek={page_to_dirty} conv=notrunc"
         )
 
-        validate_metrics(uvm)
+        validate_metrics(vm)
 
 
 def timed_memory_hotplug(uvm, size, metrics, metric_prefix, fc_metric_name):
@@ -454,22 +509,21 @@ def timed_memory_hotplug(uvm, size, metrics, metric_prefix, fc_metric_name):
 
 
 @pytest.mark.nonci
+@pin_vm_backend(VM_BACKEND_KVM)
 @pytest.mark.parametrize(
     "hotplug_size",
     [
         1024,
-        2048,
         4096,
-        8192,
         16384,
     ],
 )
 @pytest.mark.parametrize(
     "huge_pages",
-    [HugePagesConfig.NONE, HugePagesConfig.HUGETLBFS_2MB],
+    HugePagesConfig,
 )
 def test_memory_hotplug_latency(
-    microvm_factory, guest_kernel_default, rootfs, hotplug_size, huge_pages, metrics
+    microvm_factory, guest_kernel, rootfs, hotplug_size, huge_pages, metrics
 ):
     """Test the latency of hotplugging memory"""
 
@@ -479,8 +533,8 @@ def test_memory_hotplug_latency(
             "slot_size_mib": 128,
             "block_size_mib": 2,
         }
-        uvm_plain = microvm_factory.build(guest_kernel_default, rootfs, pci=True)
-        uvm = uvm_booted_memhp(uvm_plain, None, None, False, config, None, None, None)
+        uvm = microvm_factory.build(guest_kernel, rootfs, pci=True)
+        uvm = uvm_booted_memhp(uvm, None, None, False, config, huge_pages, None, None)
 
         if i == 0:
             metrics.set_dimensions(
@@ -499,3 +553,34 @@ def test_memory_hotplug_latency(
         timed_memory_hotplug(uvm, 0, metrics, "hotunplug", "unplug_agg")
         timed_memory_hotplug(uvm, hotplug_size, metrics, "hotplug_2nd", "plug_agg")
         uvm.kill()
+
+
+# The enclave transport does not handle virtio device reset: it never consumes
+# reset_count from the info-page device entry header, so a guest driver rebind
+# leaves the parent with stale queue state.
+@pin_vm_backend(VM_BACKEND_KVM)
+def test_device_reset(uvm):
+    """
+    Test that virtio-mem device reset works.
+
+    Note: the Linux virtio-mem driver does not support rebinding when memory is
+    plugged (the resource region can't be re-registered), so we reset without
+    any plugged memory and verify the device is functional afterwards.
+    """
+    config = {"total_size_mib": 1024, "slot_size_mib": 128, "block_size_mib": 2}
+    uvm = uvm_booted_memhp(uvm, None, None, False, config, None, None, None)
+    base_mib = MeminfoGuest(uvm).get().mem_total.mib()
+
+    # Reset the device via driver unbind/bind.
+    virtio_dev = uvm.ssh.check_output(
+        "ls -d /sys/bus/virtio/drivers/virtio_mem/virtio* | xargs -n1 basename"
+    ).stdout.strip()
+
+    uvm.ssh.check_output(
+        f"echo {virtio_dev} > /sys/bus/virtio/drivers/virtio_mem/unbind"
+    )
+    uvm.ssh.check_output(f"echo {virtio_dev} > /sys/bus/virtio/drivers/virtio_mem/bind")
+
+    # Verify the device is functional after reset by hotplugging memory.
+    # check_hotplug() asserts that guest mem_total reflects the new size.
+    check_hotplug(uvm, 256, base_mib)

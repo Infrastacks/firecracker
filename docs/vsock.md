@@ -1,5 +1,11 @@
 # Using the Firecracker Virtio-vsock Device
 
+> [!NOTE]
+>
+> Vsock also works in a [Nitro Sandbox](nitro-sandboxes/README.md). In a
+> confidential sandbox the device additionally accepts `dmb_size_mib`; see
+> [DMB size](nitro-sandboxes/features.md#dmb-size).
+
 ## Table of Contents
 
 - [Prerequisites](#prerequisites)
@@ -62,6 +68,12 @@ an acknowledgement message to the connecting end (host-side), in the form "OK
 PORT\\n", where `PORT` is the vsock port number assigned to the host end. If no
 one is listening, Firecracker will terminate the host connection.
 
+Firecracker limits the combined number of vsock connections and host sockets
+waiting for a connect command to 1023. At this limit, a new connection from
+either the host or the guest closes the oldest host socket still waiting for a
+connect command to make room. If every slot is held by an established
+connection, the new connection is rejected.
+
 Client A initiates connection to Server A in [figure below](#vsock-connections):
 
 1. Host: At VM configuration time, add a virtio-vsock device, with some path
@@ -83,8 +95,18 @@ the connection to an AF_UNIX socket listening on the host, at
 `/path/to/v.sock_PORT` (or whatever path was configured via the `uds_path`
 property of the vsock device), where `PORT` is the destination port (in
 decimal), as specified in the connection request packet. If no such socket
-exists, or no one is listening on it, a connection cannot be established, and a
-VIRTIO_VSOCK_OP_RST packet will be sent back to the guest.
+exists, no one is listening on it, or its accept backlog is full, a connection
+cannot be established, and a VIRTIO_VSOCK_OP_RST packet will be sent back to the
+guest.
+
+> [!NOTE]
+>
+> Ports in the range `[2^30, 2^31)` (i.e. `1073741824` to `2147483647`) are
+> reserved for host-side ports of
+> [host-initiated connections](#host-initiated-connections). Guest connection
+> requests to a port in this range are always rejected with a
+> VIRTIO_VSOCK_OP_RST packet, so host AF_UNIX sockets must not listen at
+> `/path/to/v.sock_PORT` with `PORT` in this range.
 
 Client B initiates connection to Server B in [figure below](#vsock-connections):
 

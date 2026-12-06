@@ -7,7 +7,7 @@
 
 use byteorder::{ByteOrder, LittleEndian};
 use serde::{Deserialize, Serialize};
-use zerocopy::{FromBytes, IntoBytes};
+use zerocopy::IntoBytes;
 
 use crate::logger::warn;
 use crate::pci::{PciCapabilityId, PciClassCode};
@@ -23,6 +23,8 @@ pub enum PciConfigurationError {
     InvalidBarsLength(usize),
     /// Invalid cap_pci_cfg length: {0}
     InvalidCapPciCfgLength(usize),
+    /// Invalid bar_idx: {0}
+    InvalidBarIdx(u8),
 }
 
 // The number of 32bit registers in the config space, 4096 bytes.
@@ -30,7 +32,8 @@ const NUM_CONFIGURATION_REGISTERS: usize = 1024;
 
 const STATUS_REG: usize = 1;
 const STATUS_REG_CAPABILITIES_USED_MASK: u32 = 0x0010_0000;
-const ROM_BAR_REG: u16 = 12;
+/// ROM bar register index
+pub const ROM_BAR_REG: u16 = 12;
 const ROM_BAR_ADDR_MASK: u32 = 0xffff_f800;
 const MSI_CAPABILITY_REGISTER_MASK: u32 = 0x0071_0000;
 const MSIX_CAPABILITY_REGISTER_MASK: u32 = 0xc000_0000;
@@ -38,6 +41,16 @@ const CAPABILITY_LIST_HEAD_OFFSET: u8 = 0x34;
 const FIRST_CAPABILITY_OFFSET: u8 = 0x40;
 const CAPABILITY_MAX_OFFSET: u16 = 192;
 
+/// PCI configuration register index of the Command/Status DWORD.
+pub const COMMAND_REG: u16 = 1;
+/// Command register "I/O Space Enable" bit
+pub const COMMAND_IO_SPACE_ENABLE: u32 = 1 << 0;
+/// Command register "Memory Space Enable" bit
+pub const COMMAND_MEMORY_SPACE_ENABLE: u32 = 1 << 1;
+/// Command register "Bus Master Enable" bit
+pub const COMMAND_BUS_MASTER_ENABLE: u32 = 1 << 2;
+/// Command register "Interrupt Disable" bit
+pub const COMMAND_INTX_DISABLE: u32 = 1 << 10;
 /// First register in the BARs region
 pub const BAR0_REG_IDX: u16 = 4;
 /// Number of BAR registers
@@ -68,8 +81,25 @@ pub struct Bar {
     pub encoded_addr: u32,
     /// Encoded size value of the register (according to PCI rules of size encoding).
     pub encoded_size: u32,
-    /// Indicator if the register was prepared to be read as the `size` instead of `addr`
-    pub about_to_be_read: bool,
+}
+
+impl Bar {
+    /// Is this BAR used
+    pub fn used(&self) -> bool {
+        !(self.encoded_addr == 0 && self.encoded_size == 0)
+    }
+
+    /// Is this a 64bit BAR
+    /// Must be called only on lower register of the BAR
+    pub fn is_64bit(&self) -> bool {
+        (self.encoded_addr & 0b100) == 0b100
+    }
+
+    /// Is this a Prefetchable BAR
+    /// Must be called only on lower register of the BAR
+    pub fn is_prefetchable(&self) -> bool {
+        (self.encoded_addr & 0b1000) == 0b1000
+    }
 }
 
 /// Specifies if the BAR is prefetchable
@@ -82,6 +112,16 @@ pub enum BarPrefetchable {
     Yes = 1,
 }
 
+impl From<bool> for BarPrefetchable {
+    fn from(value: bool) -> Self {
+        if value {
+            BarPrefetchable::Yes
+        } else {
+            BarPrefetchable::No
+        }
+    }
+}
+
 /// Type to handle basic interactions with BARs region
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 pub struct Bars {
@@ -89,6 +129,24 @@ pub struct Bars {
     pub bars: [Bar; NUM_BAR_REGS as usize],
 }
 impl Bars {
+    /// Set a BAR slot as a single 32bit bar
+    pub fn set_bar_32(&mut self, bar_idx: u8, addr: u32, size: u32, prefetchable: BarPrefetchable) {
+        assert_ne!(size, 0);
+        assert!(size.is_power_of_two());
+        assert!(addr & 0b1111 == 0);
+        addr.checked_add(size - 1).unwrap();
+        assert!(bar_idx < NUM_BAR_REGS);
+
+        // Unused BARs will have address and size of 0
+        assert_eq!(self.bars[bar_idx as usize].encoded_addr, 0);
+        assert_eq!(self.bars[bar_idx as usize].encoded_size, 0);
+
+        let size = encode_32_bits_bar_size(size);
+        let prefetchable = (prefetchable as u32) << 3;
+        self.bars[bar_idx as usize].encoded_addr = addr | prefetchable;
+        self.bars[bar_idx as usize].encoded_size = size;
+    }
+
     /// Set 2 consecutive BAR slots as a single 64bit bar
     pub fn set_bar_64(&mut self, bar_idx: u8, addr: u64, size: u64, prefetchable: BarPrefetchable) {
         assert_ne!(size, 0);
@@ -114,47 +172,118 @@ impl Bars {
         self.bars[(bar_idx + 1) as usize].encoded_addr = addr_hi;
         self.bars[(bar_idx + 1) as usize].encoded_size = size_hi;
     }
+
+    /// Get the address of the 32bit or 64bit BAR
+    pub fn get_bar_addr(&self, bar_idx: u8) -> u64 {
+        assert!(self.bar_idx_valid(bar_idx));
+        let bar = &self.bars[bar_idx as usize];
+        if bar.is_64bit() {
+            self.get_bar_addr_64(bar_idx)
+        } else {
+            self.get_bar_addr_32(bar_idx)
+        }
+    }
+
+    /// Get the size of the 32bit or 64bit BAR
+    pub fn get_bar_size(&self, bar_idx: u8) -> u64 {
+        assert!(self.bar_idx_valid(bar_idx));
+        let bar = &self.bars[bar_idx as usize];
+        if bar.is_64bit() {
+            self.get_bar_size_64(bar_idx)
+        } else {
+            self.get_bar_size_32(bar_idx)
+        }
+    }
+
+    /// Check if the bar_idx points to the valid BAR
+    pub fn bar_idx_valid(&self, bar_idx: u8) -> bool {
+        if NUM_BAR_REGS <= bar_idx {
+            return false;
+        }
+
+        // Start from BAR 0 and count up the used BARs. This way `i` always will point to the index
+        // of the beginning of the BAR (the 32bit BAR or the first part of 64bit BAR) If after this
+        // counting `i` is bigger than `bar_idx`, then `bar_idx` points to the upper part of the
+        // 64bit BAR and this is illegal.
+        let mut i: u8 = 0;
+        while i < bar_idx {
+            if self.bars[i as usize].is_64bit() {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        i == bar_idx
+    }
+
+    /// Get the address of the 32bit bar
+    pub fn get_bar_addr_32(&self, bar_idx: u8) -> u64 {
+        assert!(self.bar_idx_valid(bar_idx));
+        let bar = &self.bars[bar_idx as usize];
+        assert!(!bar.is_64bit());
+        u64::from(bar.encoded_addr & !0b1111)
+    }
+
     /// Get the address of the 64bit bar
     pub fn get_bar_addr_64(&self, bar_idx: u8) -> u64 {
         assert!(bar_idx < NUM_BAR_REGS - 1);
+        assert!(self.bar_idx_valid(bar_idx));
+        let bar_lo = &self.bars[bar_idx as usize];
+        assert!(bar_lo.is_64bit());
         let addr_hi = self.bars[(bar_idx + 1) as usize].encoded_addr;
-        let addr_lo = self.bars[bar_idx as usize].encoded_addr & !0b1111;
+        let addr_lo = bar_lo.encoded_addr & !0b1111;
         (addr_hi as u64) << 32 | (addr_lo as u64)
     }
+
+    /// Get the size of the 32bit bar
+    pub fn get_bar_size_32(&self, bar_idx: u8) -> u64 {
+        assert!(self.bar_idx_valid(bar_idx));
+        let bar = &self.bars[bar_idx as usize];
+        assert!(!bar.is_64bit());
+        u64::from(decode_32_bits_bar_size(bar.encoded_size))
+    }
+
+    /// Get the size of the 64bit bar
+    pub fn get_bar_size_64(&self, bar_idx: u8) -> u64 {
+        assert!(bar_idx < NUM_BAR_REGS - 1);
+        assert!(self.bar_idx_valid(bar_idx));
+        let bar_lo = &self.bars[bar_idx as usize];
+        assert!(bar_lo.is_64bit());
+        let size_hi = self.bars[(bar_idx + 1) as usize].encoded_size;
+        let size_lo = self.bars[bar_idx as usize].encoded_size;
+        decode_64_bits_bar_size(size_hi, size_lo)
+    }
+
     /// Writes into a given BAR register at the given offset
     pub fn write(&mut self, bar_idx: u8, offset: u8, data: &[u8]) {
         // There are only 6 registers each 4 bytes long
         assert!(bar_idx < NUM_BAR_REGS);
         assert!(offset as usize + data.len() <= 4);
-        if let Ok(value) = u32::read_from_bytes(data)
-            && value == 0xffff_ffff
-        {
-            self.bars[bar_idx as usize].about_to_be_read = true;
-        } else {
-            self.bars[bar_idx as usize].about_to_be_read = false;
-            // There is no BAR relocation support as of right now.
-            // PCI specification does not provide a way for a device to
-            // tell the driver that it does not support BAR relocation, but
-            // linux kernel does check this at:
-            // https://elixir.bootlin.com/linux/v6.19.8/source/drivers/pci/setup-res.c#L107
-        }
+
+        let bar = &mut self.bars[bar_idx as usize];
+
+        // Note that the actual BAR relocation takes effect when the guest
+        // enables memory-space decoding in the command register. This is
+        // because updating a 64-bit BAR requires more than one write.
+        // See maybe_relocate_bar().
+        let mut reg = bar.encoded_addr.to_le_bytes();
+        reg[offset as usize..][..data.len()].copy_from_slice(data);
+        let value = u32::from_le_bytes(reg);
+        // The address needs to be aligned to the BAR size. The low bits of the
+        // BAR corresponding to the size/alignment are non-writable. For
+        // example, if the BAR size is 1MiB, the last 20 bits are non-writable.
+        // Bar::encoded_size is the writable bits mask: !(size - 1)
+        let writable = bar.encoded_size;
+        bar.encoded_addr = (value & writable) | (bar.encoded_addr & !writable);
     }
+
     /// Reads from a given BAR register at the given offset
-    pub fn read(&mut self, bar_idx: u8, offset: u8, data: &mut [u8]) {
+    pub fn read(&self, bar_idx: u8, offset: u8, data: &mut [u8]) {
         // There are only 6 registers each 4 bytes long
         assert!(bar_idx < NUM_BAR_REGS);
         assert!(offset as usize + data.len() <= 4);
-        let bar = &mut self.bars[bar_idx as usize];
-        let bytes = if bar.about_to_be_read {
-            // This technically allows for an inconsistent behaviour where the guest would read
-            // only a part of the `size` of the BAR on the first read, but will get `addr` bytes
-            // on following reads. Any sane driver will read the whole register, so this should
-            // not be an issue. This will be fixed once we support BAR relocation/resizing.
-            bar.about_to_be_read = false;
-            bar.encoded_size.as_bytes()
-        } else {
-            bar.encoded_addr.as_bytes()
-        };
+        let bar = &self.bars[bar_idx as usize];
+        let bytes = bar.encoded_addr.as_bytes();
         data.copy_from_slice(&bytes[offset as usize..][..data.len()]);
     }
 }
@@ -167,14 +296,32 @@ pub trait PciCapability {
     fn id(&self) -> PciCapabilityId;
 }
 
-// This encodes the BAR size as expected by the software running inside the guest.
-// It assumes that bar_size is not 0
-fn encode_64_bits_bar_size(bar_size: u64) -> (u32, u32) {
+/// Encode 32bit BAR size
+/// It assumes that bar_size is not 0
+pub fn encode_32_bits_bar_size(bar_size: u32) -> u32 {
+    assert_ne!(bar_size, 0);
+    !(bar_size - 1)
+}
+
+/// Decode 32bit BAR size
+pub fn decode_32_bits_bar_size(encoded_size: u32) -> u32 {
+    (!encoded_size).wrapping_add(1)
+}
+
+/// Encode 64bit BAR size
+/// It assumes that bar_size is not 0
+pub fn encode_64_bits_bar_size(bar_size: u64) -> (u32, u32) {
     assert_ne!(bar_size, 0);
     let result = !(bar_size - 1);
     let result_hi = (result >> 32) as u32;
     let result_lo = (result & 0xffff_ffff) as u32;
     (result_hi, result_lo)
+}
+
+/// Decode 64bit BAR size
+pub fn decode_64_bits_bar_size(encoded_size_hi: u32, encoded_size_lo: u32) -> u64 {
+    let result = (u64::from(encoded_size_hi) << 32) | (u64::from(encoded_size_lo));
+    (!result).wrapping_add(1)
 }
 
 /// PCI configuration space state for (de)serialization
@@ -229,8 +376,65 @@ impl PciConfiguration {
         }
     }
 
+    /// Create a new type 1 (PCI-to-PCI bridge) configuration header.
+    pub fn new_type1(
+        vendor_id: u16,
+        device_id: u16,
+        revision_id: u8,
+        class_code: PciClassCode,
+        subclass: u8,
+    ) -> Self {
+        let mut registers = [0u32; NUM_CONFIGURATION_REGISTERS];
+        let mut writable_bits = [0u32; NUM_CONFIGURATION_REGISTERS];
+
+        registers[0] = (u32::from(device_id) << 16) | u32::from(vendor_id);
+        writable_bits[1] = 0x0000_ffff; // Status (r/o), command (r/w)
+        registers[2] = (u32::from(class_code as u8) << 24)
+            | (u32::from(subclass) << 16)
+            | u32::from(revision_id);
+        // Header Type 1 (bridge) in byte 2 of register 3; cacheline size
+        // (byte 0) and latency timer (byte 1) are read/write.
+        registers[3] = 0x0001_0000;
+        writable_bits[3] = 0x0000_ffff;
+
+        // Secondary Latency Timer | Subordinate Bus | Secondary Bus | Primary Bus.
+        writable_bits[6] = 0xffff_ffff;
+
+        // The three forwarding windows (Memory, Prefetchable Memory, I/O) are
+        // all programmed with their base above their limit, which is how a
+        // bridge encodes "this window forwards nothing". The guest will
+        // program these.
+
+        // Secondary Status 0x0000 (r/o) | I/O Limit 0x00 | I/O Base 0xf0
+        registers[7] = 0x0000_00f0;
+        writable_bits[7] = 0x0000_f0f0;
+        // Memory Limit 0x0000 | Memory Base 0xfff0
+        registers[8] = 0x0000_fff0;
+        writable_bits[8] = 0xfff0_fff0;
+        // Prefetchable Memory Limit 0x0001 | Prefetchable Memory Base 0xfff1.
+        // The capability nibbles are hardwired to 1 to advertise a 64-bit
+        // capable window.
+        registers[9] = 0x0001_fff1;
+        writable_bits[9] = 0xfff0_fff0;
+        // Prefetchable Base Upper 32 bits
+        writable_bits[10] = 0xffff_ffff;
+        // Prefetchable Limit Upper 32 bits
+        writable_bits[11] = 0xffff_ffff;
+        // I/O Base/Limit Upper 16 bits
+        writable_bits[12] = 0x0000_0000;
+        // Bridge Control (bytes 2-3) and Interrupt Line (byte 0)
+        // are read/write; Interrupt Pin (byte 1) is read-only.
+        writable_bits[15] = 0xffff_00ff;
+
+        PciConfiguration {
+            registers,
+            writable_bits,
+            last_capability: None,
+        }
+    }
+
     /// Create a type 0 PCI configuration from snapshot state
-    pub fn type0_from_state(state: PciConfigurationState) -> Result<Self, PciConfigurationError> {
+    pub fn from_state(state: PciConfigurationState) -> Result<Self, PciConfigurationError> {
         let reg_len = state.registers.len();
         let registers = state
             .registers
@@ -693,35 +897,56 @@ mod tests {
 
     #[test]
     #[should_panic]
-    fn test_bars_size_no_power_of_two() {
+    fn test_bars_set_bar_32_size_no_power_of_two() {
+        let mut bars = Bars::default();
+        bars.set_bar_32(0, 0x1000, 0x1001, BarPrefetchable::No);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_bars_set_bar_32_bad_bar_index() {
+        let mut bars = Bars::default();
+        bars.set_bar_32(NUM_BAR_REGS, 0x1000, 0x1000, BarPrefetchable::No);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_bars_set_bar_32_bar_size_overflows() {
+        let mut bars = Bars::default();
+        bars.set_bar_32(0, u32::MAX - 0xf, 0x20, BarPrefetchable::No);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_bars_set_bar_64_size_no_power_of_two() {
         let mut bars = Bars::default();
         bars.set_bar_64(0, 0x1000, 0x1001, BarPrefetchable::No);
     }
 
     #[test]
     #[should_panic]
-    fn test_bars_bad_bar_index() {
+    fn test_bars_set_bar_64_invalid_bar_index() {
         let mut bars = Bars::default();
         bars.set_bar_64(NUM_BAR_REGS, 0x1000, 0x1000, BarPrefetchable::No);
     }
 
     #[test]
     #[should_panic]
-    fn test_bars_bad_64bit_bar_index() {
+    fn test_bars_set_bar_64_bad_bar_index() {
         let mut bars = Bars::default();
         bars.set_bar_64(NUM_BAR_REGS - 1, 0x1000, 0x1000, BarPrefetchable::No);
     }
 
     #[test]
     #[should_panic]
-    fn test_bars_bar_size_overflows() {
+    fn test_bars_set_bar_64_bar_size_overflows() {
         let mut bars = Bars::default();
-        bars.set_bar_64(0, u64::MAX, 0x2, BarPrefetchable::No);
+        bars.set_bar_64(0, u64::MAX - 0xf, 0x20, BarPrefetchable::No);
     }
 
     #[test]
     #[should_panic]
-    fn test_bars_lower_bar_free_upper_used() {
+    fn test_bars_set_bar_64_lower_bar_free_upper_used() {
         let mut bars = Bars::default();
         bars.set_bar_64(1, 0x1000, 0x1000, BarPrefetchable::No);
         bars.set_bar_64(0, 0x1000, 0x1000, BarPrefetchable::No);
@@ -729,7 +954,7 @@ mod tests {
 
     #[test]
     #[should_panic]
-    fn test_bars_lower_bar_used() {
+    fn test_bars_set_bar_64_lower_bar_used() {
         let mut bars = Bars::default();
         bars.set_bar_64(0, 0x1000, 0x1000, BarPrefetchable::No);
         bars.set_bar_64(0, 0x1000, 0x1000, BarPrefetchable::No);
@@ -737,21 +962,205 @@ mod tests {
 
     #[test]
     #[should_panic]
-    fn test_bars_upper_bar_used() {
+    fn test_bars_set_bar_64_upper_bar_used() {
         let mut bars = Bars::default();
         bars.set_bar_64(0, 0x1000, 0x1000, BarPrefetchable::No);
         bars.set_bar_64(1, 0x1000, 0x1000, BarPrefetchable::No);
+    }
+
+    #[test]
+    fn test_bars_get_bar_addr_32() {
+        let mut bars = Bars::default();
+        bars.set_bar_32(0, 0x1000, 0x1000, BarPrefetchable::No);
+        bars.set_bar_32(1, 0x2000, 0x2000, BarPrefetchable::No);
+        assert_eq!(bars.get_bar_addr_32(0), 0x1000);
+        assert_eq!(bars.get_bar_addr_32(1), 0x2000);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_bars_get_bar_addr_32_on_64bit_bar() {
+        let mut bars = Bars::default();
+        bars.set_bar_64(0, 0x1000, 0x1000, BarPrefetchable::No);
+        bars.get_bar_addr_32(0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_bars_get_bar_addr_32_on_top_half_of_64bit_bar() {
+        let mut bars = Bars::default();
+        bars.set_bar_64(0, 0x1000, 0x1000, BarPrefetchable::No);
+        bars.get_bar_addr_32(1);
+    }
+
+    #[test]
+    fn test_bars_get_bar_addr_64() {
+        let mut bars = Bars::default();
+        bars.set_bar_64(0, 0x1000, 0x1000, BarPrefetchable::No);
+        assert_eq!(bars.get_bar_addr_64(0), 0x1000);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_bars_get_bar_addr_64_on_32bit_bar() {
+        let mut bars = Bars::default();
+        bars.set_bar_32(0, 0x1000, 0x1000, BarPrefetchable::No);
+        bars.get_bar_addr_64(0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_bars_get_bar_addr_64_on_top_half_of_64bit_bar() {
+        let mut bars = Bars::default();
+        bars.set_bar_64(0, 0x1000, 0x1000, BarPrefetchable::No);
+        bars.get_bar_addr_64(1);
+    }
+
+    #[test]
+    fn test_bars_get_bar_size_32() {
+        let mut bars = Bars::default();
+        bars.set_bar_32(0, 0x1000, 0x1000, BarPrefetchable::No);
+        bars.set_bar_32(1, 0x2000, 0x2000, BarPrefetchable::No);
+        assert_eq!(bars.get_bar_size_32(0), 0x1000);
+        assert_eq!(bars.get_bar_size_32(1), 0x2000);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_bars_get_bar_size_32_on_64bit_bar() {
+        let mut bars = Bars::default();
+        bars.set_bar_64(0, 0x1000, 0x1000, BarPrefetchable::No);
+        bars.get_bar_size_32(0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_bars_get_bar_size_32_on_top_half_of_64bit_bar() {
+        let mut bars = Bars::default();
+        bars.set_bar_64(0, 0x1000, 0x1000, BarPrefetchable::No);
+        bars.get_bar_size_32(1);
+    }
+
+    #[test]
+    fn test_bars_get_bar_size_64() {
+        let mut bars = Bars::default();
+        bars.set_bar_64(0, 0x1000, 0x1000, BarPrefetchable::No);
+        assert_eq!(bars.get_bar_size_64(0), 0x1000);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_bars_get_bar_size_64_on_32bit_bar() {
+        let mut bars = Bars::default();
+        bars.set_bar_32(0, 0x1000, 0x1000, BarPrefetchable::No);
+        bars.get_bar_size_64(0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_bars_get_bar_size_64_on_top_half_of_64bit_bar() {
+        let mut bars = Bars::default();
+        bars.set_bar_64(0, 0x1000, 0x1000, BarPrefetchable::No);
+        bars.get_bar_size_64(1);
     }
 
     #[test]
     fn test_bars_add_pci_bar() {
         let mut bars = Bars::default();
-        bars.set_bar_64(0, 0x1_0000_0000, 0x1000, BarPrefetchable::No);
-        assert_eq!(bars.get_bar_addr_64(0), 0x1_0000_0000);
+        // Explicitly use 0x4_0000_0000 address for 64bit bar so the top half of the BAR contains a
+        // value with the bit 2 set. This bit would qualify the top half as a 64bit BAR by itself
+        // if any code would use `is_64bit` call on it directly, but this must never happen.
+        bars.set_bar_64(0, 0x4_0000_0000, 0x1000, BarPrefetchable::No);
+        assert!(bars.bars[0].used());
+        assert!(bars.bars[0].is_64bit());
+        assert!(bars.bars[1].used());
+        assert!(bars.bar_idx_valid(0));
+        assert!(!bars.bar_idx_valid(1));
+        assert_eq!(bars.get_bar_addr(0), 0x4_0000_0000);
+        assert_eq!(bars.get_bar_addr_64(0), 0x4_0000_0000);
+        assert_eq!(bars.get_bar_size(0), 0x1000);
+        assert_eq!(bars.get_bar_size_64(0), 0x1000);
         let mut v: u32 = 0;
         bars.read(0, 0, v.as_mut_bytes());
         assert_eq!(v & 0xffff_fff0, 0x0);
         bars.read(1, 0, v.as_mut_bytes());
-        assert_eq!(v, 1);
+        assert_eq!(v, 4);
+
+        bars.set_bar_32(2, 0x2_0000, 0x2000, BarPrefetchable::Yes);
+        assert!(bars.bars[2].used());
+        assert!(!bars.bars[2].is_64bit());
+        assert!(bars.bar_idx_valid(2));
+        assert_eq!(bars.get_bar_addr(2), 0x2_0000);
+        assert_eq!(bars.get_bar_addr_32(2), 0x2_0000);
+        assert_eq!(bars.get_bar_size(2), 0x2000);
+        assert_eq!(bars.get_bar_size_32(2), 0x2000);
+    }
+
+    #[test]
+    fn test_bars_relocate_64bit() {
+        // A 64-bit prefetchable BAR the guest can reprogram.
+        let mut bars = Bars::default();
+        bars.set_bar_64(0, 0x1_0000_0000, 0x1000, BarPrefetchable::Yes);
+        // Low register carries the type/prefetchable flags in its low nibble:
+        // bit 3 (prefetchable) + bits 2:1 = 0b10 (64-bit) => 0b1100 = 0xc.
+        assert_eq!(bars.bars[0].encoded_addr & 0xf, 0b1100);
+
+        // The guest reassigns the BAR to 0x2_0000_0000 by writing the low then
+        // the high half of the address register.
+        bars.write(0, 0, &0x0000_0000u32.to_le_bytes());
+        bars.write(1, 0, &0x0000_0002u32.to_le_bytes());
+        assert_eq!(bars.get_bar_addr_64(0), 0x2_0000_0000);
+        // Size is unchanged and the read-only flag bits are preserved.
+        assert_eq!(bars.get_bar_size_64(0), 0x1000);
+        assert_eq!(bars.bars[0].encoded_addr & 0xf, 0b1100);
+
+        // The low address bits inside the size mask are read-only: a write that
+        // sets them is masked off (0x1234 & !(0x1000-1) == 0x1000).
+        bars.write(0, 0, &0x0000_1234u32.to_le_bytes());
+        assert_eq!(bars.get_bar_addr_64(0), 0x2_0000_1000);
+    }
+
+    #[test]
+    fn test_bars_relocate_partial_write() {
+        // Reprogramming the address one byte at a time must accumulate, and the
+        // read-only flag bits in the low register must be preserved.
+        let mut bars = Bars::default();
+        bars.set_bar_64(0, 0x1_0000_0000, 0x1000, BarPrefetchable::No);
+
+        // Write the high half (upper 32 bits of the address) byte-by-byte to 0x4000.
+        bars.write(1, 0, &[0x00]);
+        bars.write(1, 1, &[0x40]);
+        bars.write(1, 2, &[0x00]);
+        bars.write(1, 3, &[0x00]);
+        // Write the low half so the aligned base becomes 0x0020_0000.
+        bars.write(0, 0, &0x0020_0000u32.to_le_bytes());
+
+        assert_eq!(bars.get_bar_addr_64(0), 0x4000_0020_0000);
+        // The 64-bit type flag (bit 2) survives the low-register writes.
+        assert!(bars.bars[0].is_64bit());
+    }
+
+    #[test]
+    fn test_bars_sizing_probe() {
+        // Writing all 1s leaves the encoded size in the register.
+        let mut bars = Bars::default();
+        bars.set_bar_64(0, 0x1_0000_0000, 0x1000, BarPrefetchable::No);
+
+        bars.write(0, 0, &0xffff_ffffu32.to_le_bytes());
+        let mut v: u32 = 0;
+        bars.read(0, 0, v.as_mut_bytes());
+        // Encoded size of a 4 KiB BAR, with the read-only 64-bit type flag
+        // (bit 2) preserved.
+        assert_eq!(v, 0xffff_f000 | 0b100);
+        // The register keeps reporting the size until the guest writes an
+        // address back, so a second read gives the same value.
+        bars.read(0, 0, v.as_mut_bytes());
+        assert_eq!(v, 0xffff_f000 | 0b100);
+
+        // The guest restores the address it saved before the probe.
+        bars.write(0, 0, &0x0000_0000u32.to_le_bytes());
+        assert_eq!(bars.get_bar_addr_64(0), 0x1_0000_0000);
+        assert_eq!(bars.get_bar_size_64(0), 0x1000);
+        assert!(bars.bars[0].is_64bit());
     }
 }

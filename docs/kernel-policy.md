@@ -27,6 +27,7 @@ and removed in a following release, after its minimum end of support date.
 | --------: | ----------: | -----------: | ------------------: |
 |        4K |       v5.10 |       v1.0.0 |          2024-01-31 |
 |        4K |        v6.1 |       v1.5.0 |          2025-10-12 |
+|        4K |       v6.18 |      v1.16.0 |          2028-05-28 |
 
 ### Guest Kernel
 
@@ -34,6 +35,7 @@ and removed in a following release, after its minimum end of support date.
 | --------: | -----------: | -----------: | ------------------: |
 |        4K |        v5.10 |       v1.0.0 |          2024-01-31 |
 |        4K |         v6.1 |       v1.9.0 |          2026-09-02 |
+|        4K |        v6.18 |      v1.16.1 |          2028-06-01 |
 
 The guest kernel configs used in our validation pipelines can be found
 [here](../resources/guest_configs/) while a breakdown of the relevant guest
@@ -78,6 +80,8 @@ The configuration items that may be relevant for Firecracker are:
   - `CONFIG_VIRTIO_PCI`
   - `CONFIG_PCI_HOST_COMMON`
   - `CONFIG_PCI_HOST_GENERIC`
+  - `CONFIG_HOTPLUG_PCI`
+  - `CONFIG_HOTPLUG_PCI_PCIE`
 
 There are also guest config options which are dependant on the platform on which
 Firecracker is run:
@@ -129,8 +133,9 @@ configurations for the guest kernel are:
 
 > [!NOTE]
 >
-> Firecracker does not support PCI devices. The `CONFIG_PCI` option is needed
-> for ACPI initialization inside the guest.
+> The `CONFIG_PCI` option is needed for ACPI initialization inside the guest,
+> even when Firecracker runs without [PCI support](#booting-with-pci) and
+> creates VirtIO devices using the MMIO transport.
 
 ACPI supersedes the legacy way of booting a microVM, i.e. via MPTable and
 command line parameters for VirtIO devices.

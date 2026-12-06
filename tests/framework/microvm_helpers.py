@@ -114,7 +114,7 @@ class MicrovmHelpers:
         This may be useful for example to get a terminal
         """
         ip = self.vm.iface["eth0"]["iface"].guest_ip
-        return f"{self.vm.netns.cmd_prefix()} ssh -o StrictHostKeyChecking=no -i {self.vm.ssh_key} root@{ip}"
+        return f"{self.vm.netns.cmd_prefix()} ssh -o StrictHostKeyChecking=no -o KexAlgorithms=ecdh-sha2-nistp521 -o HostKeyAlgorithms=rsa-sha2-512 -c aes256-ctr -i {self.vm.ssh_key} root@{ip}"
 
     def tmux_ssh(self, cmd=""):
         """Open a tmux window with an SSH session to the VM"""
@@ -250,13 +250,17 @@ class MicrovmHelpers:
     def tmux_gdb(self):
         """Run GDB on a new tmux window"""
         chroot_gdb_socket = Path(self.vm.jailer.chroot_path(), self.vm.gdb_socket)
+        # rebuild.sh builds each kernel version in resources/linux-<major.minor>
+        kernel_tree = "resources/linux-" + ".".join(
+            self.vm.guest_kernel.version.split(".")[:2]
+        )
 
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".gdb", delete=False, prefix="fc_gdb_"
         ) as f:
             f.write(f"""
                 target remote {chroot_gdb_socket}
-                directory resources/linux
+                directory {kernel_tree}
                 hbreak start_kernel
                 continue
             """)
@@ -267,5 +271,5 @@ class MicrovmHelpers:
                 echo 'waiting for {chroot_gdb_socket}';
                 sleep 1;
             done;
-            gdb {self.vm.kernel_file} -x {gdb_script}
+            gdb {self.vm.guest_kernel.vmlinux} -x {gdb_script}
             """)

@@ -10,6 +10,7 @@ pub mod metrics;
 pub mod persist;
 pub mod request;
 pub mod test_utils;
+mod worker;
 
 use vm_memory::GuestMemoryError;
 
@@ -22,9 +23,15 @@ use crate::devices::virtio::queue::FIRECRACKER_MAX_QUEUE_SIZE;
 pub const SECTOR_SHIFT: u8 = 9;
 /// Size of block sector.
 pub const SECTOR_SIZE: u32 = (0x01_u32) << SECTOR_SHIFT;
+/// Maximum sectors accepted in a single discard range.
+///
+/// Keep this bounded so guest fstrim is split into predictable chunks instead
+/// of letting one large discard ioctl block the VMM thread for too long.
+pub const MAX_DISCARD_SECTORS: u32 = (128_u32 << 20) / SECTOR_SIZE;
 /// The number of queues of block device.
-pub const BLOCK_NUM_QUEUES: usize = 1;
-pub const BLOCK_QUEUE_SIZES: [u16; BLOCK_NUM_QUEUES] = [FIRECRACKER_MAX_QUEUE_SIZE];
+pub const DEFAULT_BLOCK_NUM_QUEUES: u16 = 1;
+
+pub const BLOCK_QUEUE_SIZE: u16 = FIRECRACKER_MAX_QUEUE_SIZE;
 // The virtio queue can hold up to 256 descriptors, but 1 request spreads across 2-3 descriptors.
 // So we can use 128 IO_URING entries without ever triggering a FullSq Error.
 /// Maximum number of io uring entries we allow in the queue.
@@ -39,14 +46,18 @@ pub enum VirtioBlockError {
     DescriptorChainTooShort,
     /// Guest gave us a descriptor that was too short to use.
     DescriptorLengthTooSmall,
-    /// Getting a block's metadata fails for any reason.
+    /// Getting a block's metadata fails for any reason: {0}
     GetFileMetadata(std::io::Error),
-    /// Guest gave us bad memory addresses.
+    /// Guest gave us bad memory addresses: {0}
     GuestMemory(GuestMemoryError),
     /// The data length is invalid.
     InvalidDataLength,
     /// The requested operation would cause a seek beyond disk end.
     InvalidOffset,
+    /// Discard is not supported with the async IO engine.
+    DiscardAsyncUnsupported,
+    /// Discard is not supported with read-only drives.
+    DiscardReadOnlyUnsupported,
     /// Guest gave us a read only descriptor that protocol says to write to.
     UnexpectedReadOnlyDescriptor,
     /// Guest gave us a write only descriptor that protocol says to read from.
@@ -63,4 +74,6 @@ pub enum VirtioBlockError {
     RateLimiter(std::io::Error),
     /// Persistence error: {0}
     Persist(crate::devices::virtio::persist::PersistError),
+    /// Error spawning the block worker thread: {0}
+    ThreadSpawn(std::io::Error),
 }

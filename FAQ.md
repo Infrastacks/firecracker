@@ -37,7 +37,7 @@ to integrate with container ecosystems.
 The Firecracker VMM is built to be processor agnostic. Intel, AMD and 64 bit ARM
 processors are supported for production workloads.
 
-You can find more details [here](README.md#supported-platforms).
+You can find more details [here](README.md#tested-platforms).
 
 ### Can Firecracker be used within the container ecosystem?
 
@@ -64,6 +64,16 @@ streamlined kernel loading process enables a < 125 ms startup time and a < 5 MiB
 memory footprint. The Firecracker process also provides a RESTful control API,
 handles resource rate limiting for microVMs, and provides a microVM metadata
 service to enable the sharing of configuration data between the host and guest.
+
+### Can Firecracker run a guest without KVM?
+
+Yes. On an Amazon EC2 instance with AWS Nitro Enclaves enabled, Firecracker can
+launch a guest as a **Nitro Sandbox**, a virtual machine isolated from its
+parent instance by the AWS Nitro System rather than by KVM. A sandbox uses the
+same Firecracker API and the same virtio devices, needs no `/dev/kvm` access,
+keeps its memory unreadable by the parent by default, and can attest what it is
+running. For more about sandboxes, see the
+[Nitro Sandboxes documentation](docs/nitro-sandboxes/README.md).
 
 ### What operating systems are supported by Firecracker?
 
@@ -157,8 +167,8 @@ CONFIG_PTP_1588_CLOCK=y
 CONFIG_PTP_1588_CLOCK_KVM=y
 ```
 
-Our [recommended x86_64 guest kernel config](resources/guest_configs) already
-has these included.
+Our [recommended guest kernel configs](resources/guest_configs) already have
+these included.
 
 Now `/dev/ptp0` should be available in the guest. Next you need to configure
 `/dev/ptp0` as a NTP time source.
@@ -172,6 +182,15 @@ For example when using `chrony`:
 You can see more info about the `refclock` parameters
 [here](https://chrony-project.org/doc/3.4/chrony.conf.html#refclock). Adjust
 them according to your needs.
+
+On x86_64, `/dev/ptp0` appears only when the host kernel uses a TSC-based clock
+source. The guest's KVM PTP driver uses the `KVM_HC_CLOCK_PAIRING` hypercall,
+and KVM refuses it when the host clock source is not TSC-based. The driver then
+does not register the device and prints no message. To check the host, run
+`cat /sys/devices/system/clocksource/clocksource0/current_clocksource`. If it
+prints something other than `tsc` (or `hyperv_clocksource_tsc_page` on a Hyper-V
+host), such as `kvm-clock`, use NTP in the guest with a server you control, for
+example the host.
 
 ### Each Firecracker opens 20+ file descriptors. Is this an issue?
 

@@ -54,6 +54,35 @@ If you just want to receive feedback for a contribution proposal, open an “RFC
    other channel). Add the conclusion(s) of this discussion to the pull request
    page.
 
+## Building Firecracker
+
+Firecracker is built inside a development container, driven by `tools/devtool`,
+so the only requirements on the host are `bash` and Docker:
+
+```bash
+tools/devtool build
+```
+
+This builds the `firecracker` and `jailer` binaries in `debug` mode and places
+them under `build/cargo_target/$(uname -m)-unknown-linux-musl/debug`. To build
+release binaries pass `--release`, e.g. `tools/devtool build --release`.
+
+SSH can be used to work with libraries from private git repos by passing the
+`--ssh-keys` flag to specify the paths to your public and private SSH keys on
+the host. Both are required for git authentication when fetching the
+repositories.
+
+```bash
+tools/devtool build --ssh-keys ~/.ssh/id_rsa.pub ~/.ssh/id_rsa
+```
+
+Only a single set of credentials is supported. `devtool` cannot fetch multiple
+private repos which rely on different credentials.
+
+Documentation on `devtool` can be seen with `tools/devtool --help`. To run the
+binaries you built, see the [getting started guide](docs/getting-started.md); to
+run the tests, see [tests/README.md](tests/README.md).
+
 ## Contribution Quality Standards
 
 Most quality and style standards are enforced automatically during integration
@@ -62,7 +91,7 @@ following in the Firecracker root directory:
 
 ```
 cat >> .git/hooks/pre-commit << EOF
-./tools/devtool checkstyle || exit 1
+./tools/devtool checkstyle --no-clippy || exit 1
 ./tools/devtool checkbuild --all || exit 1
 EOF
 ```
@@ -72,7 +101,15 @@ when running `git commit`, as well as running any other checks our CI validates
 as part of its 'Style' step. Most reported violations can be automatically fixed
 using `./tools/devtool fmt`. The second command will then check that the code
 correctly compiles on all supported architectures, and that it passes Rust
-clippy rules defined for the project.
+clippy rules defined for the project. `--no-clippy` skips the clippy runs that
+the second command covers too; drop it if you run `checkstyle` on its own.
+
+While working on a change you may also find these useful:
+[debugging the guest with GDB](docs/gdb-debugging.md),
+[tracing](docs/tracing.md), [fuzzing](docs/fuzzing.md) and
+[formal verification](docs/formal-verification.md). When changing the HTTP API
+or the command line, the [API change runbook](docs/api-change-runbook.md)
+describes how we version and deprecate them.
 
 Your contribution needs to meet the following standards:
 

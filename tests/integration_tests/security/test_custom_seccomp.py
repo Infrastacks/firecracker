@@ -6,7 +6,11 @@ import platform
 import time
 from pathlib import Path
 
+import pytest
+
 from framework import utils
+from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
 
 def install_filter(microvm, bpf_path):
@@ -15,7 +19,8 @@ def install_filter(microvm, bpf_path):
     microvm.jailer.extra_args.update({"seccomp-filter": bpf_path.name})
 
 
-def test_allow_all(uvm_plain, seccompiler):
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_allow_all(uvm, seccompiler):
     """Test --seccomp-filter, allowing all syscalls."""
     seccomp_filter = {
         thread: {"default_action": "allow", "filter_action": "trap", "filter": []}
@@ -23,7 +28,7 @@ def test_allow_all(uvm_plain, seccompiler):
     }
 
     bpf_path = seccompiler.compile(seccomp_filter)
-    test_microvm = uvm_plain
+    test_microvm = uvm
     install_filter(test_microvm, bpf_path)
     test_microvm.spawn()
     test_microvm.basic_config()
@@ -31,7 +36,33 @@ def test_allow_all(uvm_plain, seccompiler):
     utils.assert_seccomp_level(test_microvm.firecracker_pid, "2")
 
 
-def test_working_filter(uvm_plain, seccompiler):
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_missing_block_worker_filter(uvm, seccompiler):
+    """Reject a threaded block device when its seccomp filter is missing."""
+    seccomp_filter = {
+        thread: {"default_action": "allow", "filter_action": "trap", "filter": []}
+        for thread in ["vmm", "api", "vcpu"]
+    }
+
+    bpf_path = seccompiler.compile(seccomp_filter)
+    test_microvm = uvm
+    install_filter(test_microvm, bpf_path)
+    test_microvm.spawn()
+    test_microvm.basic_config(add_root_device=False)
+    test_microvm.add_drive(
+        drive_id="rootfs",
+        path_on_host=test_microvm.rootfs_file,
+        is_root_device=True,
+        is_read_only=test_microvm.rootfs_file.suffix == ".squashfs",
+        num_queues=1,
+    )
+
+    with pytest.raises(RuntimeError, match="Missing block worker seccomp filter"):
+        test_microvm.start()
+
+
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_working_filter(uvm, seccompiler):
     """Test --seccomp-filter, rejecting some dangerous syscalls."""
 
     seccomp_filter = {
@@ -40,21 +71,32 @@ def test_working_filter(uvm_plain, seccompiler):
             "filter_action": "kill_process",
             "filter": [{"syscall": "clone"}, {"syscall": "execve"}],
         }
-        for thread in ["vmm", "api", "vcpu"]
+        for thread in ["vmm", "api", "vcpu", "blk_worker"]
     }
 
     bpf_path = seccompiler.compile(seccomp_filter)
-    test_microvm = uvm_plain
+    test_microvm = uvm
     install_filter(test_microvm, bpf_path)
     test_microvm.spawn()
-    test_microvm.basic_config()
+    test_microvm.basic_config(add_root_device=False)
+    test_microvm.add_drive(
+        drive_id="rootfs",
+        path_on_host=test_microvm.rootfs_file,
+        is_root_device=True,
+        is_read_only=test_microvm.rootfs_file.suffix == ".squashfs",
+        num_queues=1,
+    )
     test_microvm.start()
 
     # level should be 2, with no additional errors
     utils.assert_seccomp_level(test_microvm.firecracker_pid, "2")
 
 
-def test_failing_filter(uvm_plain, seccompiler):
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+# The filter traps a syscall of the vCPU threads, and enclave vCPUs do not run
+# as Firecracker threads.
+@pin_vm_backend(VM_BACKEND_KVM)
+def test_failing_filter(uvm, seccompiler):
     """Test --seccomp-filter, denying some needed syscalls."""
 
     seccomp_filter = {
@@ -65,10 +107,15 @@ def test_failing_filter(uvm_plain, seccompiler):
             "filter_action": "trap",
             "filter": [{"syscall": "ioctl"}],
         },
+        "blk_worker": {
+            "default_action": "allow",
+            "filter_action": "trap",
+            "filter": [],
+        },
     }
 
     bpf_path = seccompiler.compile(seccomp_filter)
-    test_microvm = uvm_plain
+    test_microvm = uvm
     install_filter(test_microvm, bpf_path)
     test_microvm.spawn()
     test_microvm.basic_config(vcpu_count=1)
@@ -103,9 +150,10 @@ def test_failing_filter(uvm_plain, seccompiler):
     test_microvm.mark_killed()
 
 
-def test_invalid_bpf(uvm_plain):
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_invalid_bpf(uvm):
     """Test that FC does not start, given an invalid binary filter."""
-    test_microvm = uvm_plain
+    test_microvm = uvm
 
     # Configure VM from JSON. Otherwise, the test will error because
     # the process will be killed before configuring the API socket.

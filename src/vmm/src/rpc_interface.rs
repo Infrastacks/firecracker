@@ -7,12 +7,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde_json::Value;
 use utils::time::{ClockType, get_time_us};
 
-use super::builder::build_and_boot_microvm;
+use super::builder::{StartMicrovmError, build_and_boot_microvm};
 use super::persist::{create_snapshot, restore_from_snapshot};
-use super::resources::VmResources;
+use super::resources::{ResourcesError, VmResources};
 use super::{Vmm, VmmError};
 use crate::EventManager;
-use crate::builder::StartMicrovmError;
 use crate::cpu_config::templates::{CustomCpuTemplate, GuestConfigError};
 use crate::device_manager::pci_mngr::PciManagerError;
 use crate::devices::virtio::balloon::device::{HintingStatus, StartHintingCmd};
@@ -23,13 +22,16 @@ use crate::mmds::data_store::{self, Mmds, MmdsDatastoreError};
 use crate::persist::{CreateSnapshotError, RestoreFromSnapshotError, VmInfo};
 use crate::resources::VmmConfig;
 use crate::seccomp::BpfThreadMap;
-use crate::vmm_config::HotplugDeviceConfig;
 use crate::vmm_config::balloon::{
     BalloonConfigError, BalloonDeviceConfig, BalloonStats, BalloonUpdateConfig,
     BalloonUpdateStatsConfig,
 };
 use crate::vmm_config::boot_source::{BootSourceConfig, BootSourceConfigError};
+use crate::vmm_config::device_passthrough::{
+    DevicePassthroughConfig, DevicePassthroughConfigError,
+};
 use crate::vmm_config::drive::{BlockDeviceConfig, BlockDeviceUpdateConfig, DriveError};
+use crate::vmm_config::enclave::{EnclaveConfig, EnclaveConfigError};
 use crate::vmm_config::entropy::{EntropyDeviceConfig, EntropyDeviceError};
 use crate::vmm_config::instance_info::InstanceInfo;
 use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError, MachineConfigUpdate};
@@ -45,7 +47,7 @@ use crate::vmm_config::pmem::{PmemConfig, PmemConfigError, PmemDeviceUpdateConfi
 use crate::vmm_config::serial::SerialConfig;
 use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams, SnapshotType};
 use crate::vmm_config::vsock::{VsockConfigError, VsockDeviceConfig};
-use crate::vmm_config::{self, RateLimiterUpdate};
+use crate::vmm_config::{self, HotplugDeviceConfig, RateLimiterUpdate};
 
 /// This enum represents the public interface of the VMM. Each action contains various
 /// bits of information (ids, paths, etc.).
@@ -99,6 +101,9 @@ pub enum VmmAction {
     /// Partial update of the MMDS contents.
     PatchMMDS(Value),
     /// Pause the guest, by pausing the microVM VCPUs.
+    ///
+    /// This also pauses device emulation: `ApiServerAdapter::handle_request` stops
+    /// polling the event loop and only serves API requests until `Resume`.
     Pause,
     /// Repopulate the MMDS contents.
     PutMMDS(Value),
@@ -119,6 +124,9 @@ pub enum VmmAction {
     /// Set the entropy device using `EntropyDeviceConfig` as input. This action can only be called
     /// before the microVM has booted.
     SetEntropyDevice(EntropyDeviceConfig),
+    /// Add a passthrough device using `DevicePassthroughConfig` as input. After the microVM has
+    /// booted, this hot-plugs the device.
+    InsertPassthroughDevice(DevicePassthroughConfig),
     /// Get the memory hotplug device configuration and status.
     GetMemoryHotplugStatus,
     /// Set the memory hotplug device using `MemoryHotplugConfig` as input. This action can only be
@@ -127,11 +135,16 @@ pub enum VmmAction {
     /// Updates the memory hotplug device using `MemoryHotplugConfigUpdate` as input. This action
     /// can only be called after the microVM has booted.
     UpdateMemoryHotplugSize(MemoryHotplugSizeUpdate),
+    /// Set the enclave configuration. This action can only be called before the microVM has booted.
+    SetEnclaveConfig(EnclaveConfig),
+    /// Get the enclave configuration.
+    GetEnclaveConfig,
     /// Launch the microVM. This action can only be called before the microVM has booted.
     StartMicroVm,
-    /// Send CTRL+ALT+DEL to the microVM, using the i8042 keyboard function. If an AT-keyboard
-    /// driver is listening on the guest end, this can be used to shut down the microVM gracefully.
-    #[cfg(target_arch = "x86_64")]
+    /// Send an external graceful shutdown input to the microVM.
+    ///
+    /// On x86_64 this injects CTRL+ALT+DEL through the i8042 keyboard device. On aarch64 this
+    /// injects a virtual power-button press through the PL061 GPIO device.
     SendCtrlAltDel,
     /// Update the balloon size, after microVM start.
     UpdateBalloon(BalloonUpdateConfig),
@@ -152,7 +165,9 @@ pub enum VmmAction {
     /// action can only be called before the microVM has booted.
     UpdateMachineConfiguration(MachineConfigUpdate),
     /// Hot-unplug a device.
-    HotUnplugDevice(VirtioDeviceId),
+    HotUnplugDevice(VirtioDeviceId, bool),
+    /// Hot-unplug a passthrough device.
+    HotUnplugPassthroughDevice(String, bool),
 }
 
 /// Wrapper for all errors associated with VMM actions.
@@ -208,16 +223,26 @@ pub enum VmmActionError {
     StartMicrovm(#[from] StartMicrovmError),
     /// Vsock config error: {0}
     VsockConfig(#[from] VsockConfigError),
+    /// Enclave config error: {0}
+    EnclaveConfig(#[from] EnclaveConfigError),
     /// Device ID in use
     DeviceIdInUse,
     /// Device not found
     DeviceNotFound,
     /// Cannot unplug root device
     CannotUnplugRootDevice,
+    /// Device '{0}' is not removable because it's not plugged to a PCIe root port.
+    DeviceNotRemovable(String),
     /// PCI is not enabled
     PciNotEnabled,
     /// PCI manager error: {0}
     PciManager(#[from] PciManagerError),
+    /// Enclave device error: {0}
+    NeDevice(#[from] crate::device_manager::nitro_enclave::NeDeviceError),
+    /// Device passthrough config error: {0}
+    DevicePassthroughConfig(#[from] DevicePassthroughConfigError),
+    /// Incompatible device configuration: {0}
+    IncompatibleDeviceConfiguration(#[from] ResourcesError),
 }
 
 /// The enum represents the response sent by the VMM in case of success. The response is either
@@ -241,6 +266,8 @@ pub enum VmmData {
     InstanceInformation(InstanceInfo),
     /// The microVM version.
     VmmVersion(String),
+    /// The enclave configuration.
+    EnclaveConfiguration(EnclaveConfig),
     /// The status of the memory hotplug device.
     VirtioMemStatus(VirtioMemStatus),
     /// The status of the virtio-balloon hinting run
@@ -335,7 +362,7 @@ pub enum BuildMicrovmFromRequestsError {
     PopulateMmds(#[from] data_store::MmdsDatastoreError),
     /// Loading snapshot failed.
     Restore,
-    /// Resuming MicroVM after loading snapshot failed.
+    /// Resuming MicroVM after building it for boot or loading snapshot failed.
     Resume,
 }
 
@@ -497,7 +524,17 @@ impl<'a> PrebootApiController<'a> {
             SetMmdsConfiguration(config) => self.set_mmds_config(config),
             StartMicroVm => self.start_microvm(),
             UpdateMachineConfiguration(config) => self.update_machine_config(config),
+            SetEnclaveConfig(config) => self.set_enclave_config(config),
+            GetEnclaveConfig => self
+                .vm_resources
+                .enclave
+                .clone()
+                .map(VmmData::EnclaveConfiguration)
+                .ok_or(VmmActionError::EnclaveConfig(
+                    EnclaveConfigError::NotConfigured,
+                )),
             SetEntropyDevice(config) => self.set_entropy_device(config),
+            InsertPassthroughDevice(config) => self.insert_passthrough_device(config),
             SetMemoryHotplugDevice(config) => self.set_memory_hotplug_device(config),
             // Operations not allowed pre-boot.
             CreateSnapshot(_)
@@ -515,9 +552,9 @@ impl<'a> PrebootApiController<'a> {
             | StartFreePageHinting(_)
             | GetFreePageHintingStatus
             | StopFreePageHinting
-            | HotUnplugDevice(_) => Err(VmmActionError::OperationNotSupportedPreBoot),
-            #[cfg(target_arch = "x86_64")]
-            SendCtrlAltDel => Err(VmmActionError::OperationNotSupportedPreBoot),
+            | HotUnplugDevice(..)
+            | HotUnplugPassthroughDevice(..)
+            | SendCtrlAltDel => Err(VmmActionError::OperationNotSupportedPreBoot),
         }
     }
 
@@ -531,6 +568,9 @@ impl<'a> PrebootApiController<'a> {
 
     fn insert_block_device(&mut self, cfg: BlockDeviceConfig) -> Result<VmmData, VmmActionError> {
         self.boot_path = true;
+        self.vm_resources
+            .machine_config
+            .validate_num_queues(&cfg.drive_id, cfg.num_queues)?;
         self.vm_resources
             .set_block_device(cfg)
             .map(|()| VmmData::Empty)
@@ -549,6 +589,8 @@ impl<'a> PrebootApiController<'a> {
     }
 
     fn insert_pmem_device(&mut self, cfg: PmemConfig) -> Result<VmmData, VmmActionError> {
+        self.vm_resources.compatible_with_pmem()?;
+
         self.boot_path = true;
         self.vm_resources
             .build_pmem_device(cfg)
@@ -557,11 +599,13 @@ impl<'a> PrebootApiController<'a> {
     }
 
     fn set_balloon_device(&mut self, cfg: BalloonDeviceConfig) -> Result<VmmData, VmmActionError> {
+        self.vm_resources.compatible_with_balloon()?;
+
         self.boot_path = true;
         self.vm_resources
             .set_balloon_device(cfg)
-            .map(|()| VmmData::Empty)
-            .map_err(VmmActionError::BalloonConfig)
+            .map_err(VmmActionError::BalloonConfig)?;
+        Ok(VmmData::Empty)
     }
 
     fn set_boot_source(&mut self, cfg: BootSourceConfig) -> Result<VmmData, VmmActionError> {
@@ -613,29 +657,77 @@ impl<'a> PrebootApiController<'a> {
         Ok(VmmData::Empty)
     }
 
+    fn insert_passthrough_device(
+        &mut self,
+        cfg: DevicePassthroughConfig,
+    ) -> Result<VmmData, VmmActionError> {
+        self.vm_resources.compatible_with_passthrough_device()?;
+
+        log_dev_preview_warning("device passthrough", None);
+        self.boot_path = true;
+        self.vm_resources
+            .set_passthrough_device(cfg)
+            .map(|()| VmmData::Empty)
+            .map_err(VmmActionError::DevicePassthroughConfig)
+    }
+
     fn set_memory_hotplug_device(
         &mut self,
         cfg: MemoryHotplugConfig,
     ) -> Result<VmmData, VmmActionError> {
+        self.vm_resources.compatible_with_memory_hotplug()?;
+
         self.boot_path = true;
         self.vm_resources.set_memory_hotplug_config(cfg)?;
+        Ok(VmmData::Empty)
+    }
+
+    fn set_enclave_config(&mut self, cfg: EnclaveConfig) -> Result<VmmData, VmmActionError> {
+        self.vm_resources.compatible_with_enclave()?;
+
+        self.boot_path = true;
+        self.vm_resources.set_enclave_config(cfg);
         Ok(VmmData::Empty)
     }
 
     // On success, this command will end the pre-boot stage and this controller
     // will be replaced by a runtime controller.
     fn start_microvm(&mut self) -> Result<VmmData, VmmActionError> {
-        build_and_boot_microvm(
-            &self.instance_info,
-            self.vm_resources,
-            self.event_manager,
-            self.seccomp_filters,
-        )
-        .map(|vmm| {
-            self.built_vmm = Some(vmm);
-            VmmData::Empty
-        })
-        .map_err(VmmActionError::StartMicrovm)
+        if let Some(enclave_config) = &self.vm_resources.enclave {
+            let enclave_config = enclave_config.clone();
+            crate::nitro_enclave::enclave_builder::build_and_boot_enclave(
+                &self.instance_info,
+                self.vm_resources,
+                &enclave_config,
+                self.event_manager,
+                self.seccomp_filters,
+            )
+            .map(|vmm| {
+                self.built_vmm = Some(vmm);
+                VmmData::Empty
+            })
+            .map_err(|e| VmmActionError::StartMicrovm(StartMicrovmError::from(e)))
+        } else {
+            build_and_boot_microvm(
+                &self.instance_info,
+                self.vm_resources,
+                self.event_manager,
+                self.seccomp_filters,
+            )
+            .map(|vmm| {
+                self.built_vmm = Some(vmm);
+                VmmData::Empty
+            })
+            .inspect_err(|err| {
+                // The microVM is built at this point: its vCPU threads exist, it is registered
+                // with the event manager, and a memory backend has received guest memory. We
+                // consider the process too dirty to build another one.
+                if matches!(err, StartMicrovmError::Resume(_)) {
+                    self.fatal_error = Some(BuildMicrovmFromRequestsError::Resume);
+                }
+            })
+            .map_err(VmmActionError::StartMicrovm)
+        }
     }
 
     // On success, this command will end the pre-boot stage and this controller
@@ -779,11 +871,23 @@ impl RuntimeApiController {
                 .expect("Poisoned lock")
                 .hotplug_device(HotplugDeviceConfig::Net(config), event_manager)
                 .map(|()| VmmData::Empty),
-            HotUnplugDevice(device_id) => self
+            InsertPassthroughDevice(config) => self
                 .vmm
                 .lock()
                 .expect("Poisoned lock")
-                .hot_unplug_device(device_id, event_manager)
+                .hotplug_passthrough_device(config)
+                .map(|()| VmmData::Empty),
+            HotUnplugDevice(device_id, force) => self
+                .vmm
+                .lock()
+                .expect("Poisoned lock")
+                .hot_unplug_device(device_id, event_manager, force)
+                .map(|()| VmmData::Empty),
+            HotUnplugPassthroughDevice(id, force) => self
+                .vmm
+                .lock()
+                .expect("Poisoned lock")
+                .hot_unplug_passthrough_device(id, force)
                 .map(|()| VmmData::Empty),
             Pause => self.pause(),
             PutMMDS(value) => mmds_put_data(
@@ -797,7 +901,6 @@ impl RuntimeApiController {
                 value,
             ),
             Resume => self.resume(),
-            #[cfg(target_arch = "x86_64")]
             SendCtrlAltDel => self.send_ctrl_alt_del(),
             UpdateBalloon(balloon_update) => self
                 .vmm
@@ -835,6 +938,16 @@ impl RuntimeApiController {
                 .map(|_| VmmData::Empty)
                 .map_err(VmmActionError::BalloonUpdate),
             UpdateBlockDevice(new_cfg) => self.update_block_device(new_cfg),
+            GetEnclaveConfig => {
+                let vmm = self.vmm.lock().expect("Poisoned lock");
+                vmm.enclave_config()
+                    .map(VmmData::EnclaveConfiguration)
+                    .ok_or_else(|| {
+                        VmmActionError::InternalVmm(VmmError::NotSupportedOnVmType(
+                            vmm.vm.type_name(),
+                        ))
+                    })
+            }
             UpdateNetworkInterface(netif_update) => self.update_net_rate_limiters(netif_update),
             UpdatePmemDevice(new_cfg) => self.update_pmem_device(new_cfg),
             UpdateMemoryHotplugSize(cfg) => self
@@ -852,6 +965,7 @@ impl RuntimeApiController {
             | LoadSnapshot(_)
             | PutCpuConfiguration(_)
             | SetBalloonDevice(_)
+            | SetEnclaveConfig(_)
             | SetVsockDevice(_)
             | SetMmdsConfiguration(_)
             | SetEntropyDevice(_)
@@ -866,7 +980,18 @@ impl RuntimeApiController {
         Self { vmm }
     }
 
+    /// Tears down the devices whose removal the guest has acknowledged.
+    pub fn complete_hotplug_removals(&mut self, event_manager: &mut EventManager) {
+        self.vmm
+            .lock()
+            .expect("Poisoned lock")
+            .complete_hotplug_removals(event_manager);
+    }
+
     /// Pauses the microVM by pausing the vCPUs.
+    ///
+    /// Device emulation is not stopped here; `ApiServerAdapter::handle_request` stops
+    /// polling the event loop once this returns `Ok`.
     pub fn pause(&mut self) -> Result<VmmData, VmmActionError> {
         let pause_start_us = get_time_us(ClockType::Monotonic);
 
@@ -906,8 +1031,7 @@ impl RuntimeApiController {
             .map_err(VmmActionError::InternalVmm)
     }
 
-    /// Injects CTRL+ALT+DEL keystroke combo to the inner Vmm (if present).
-    #[cfg(target_arch = "x86_64")]
+    /// Injects the external graceful-shutdown event to the inner Vmm (if present).
     fn send_ctrl_alt_del(&mut self) -> Result<VmmData, VmmActionError> {
         self.vmm
             .lock()
@@ -1037,7 +1161,9 @@ mod tests {
     use crate::builder::tests::default_vmm;
     use crate::mmds::data_store::MmdsVersion;
     use crate::seccomp::BpfThreadMap;
-    use crate::vmm_config::snapshot::{MemBackendConfig, MemBackendType};
+    use crate::vmm_config::snapshot::{
+        MemBackendConfig, MemBackendType, SnapshotLoadHugePageConfig,
+    };
 
     fn default_preboot<'a>(
         vm_resources: &'a mut VmResources,
@@ -1077,6 +1203,22 @@ mod tests {
             preboot_request(VmmAction::GetVmMachineConfig).unwrap(),
             VmmData::MachineConfiguration(MachineConfig::default())
         );
+    }
+
+    #[test]
+    fn test_preboot_get_enclave_config_without_enclave() {
+        // A VM that was never configured as an enclave has no enclave config to
+        // report, and must not be handed a fabricated default.
+        let err = preboot_request(VmmAction::GetEnclaveConfig).unwrap_err();
+        assert!(matches!(
+            err,
+            VmmActionError::EnclaveConfig(EnclaveConfigError::NotConfigured)
+        ));
+    }
+
+    #[test]
+    fn test_runtime_get_enclave_config_on_kvm_vm() {
+        runtime_request(VmmAction::GetEnclaveConfig).unwrap_err();
     }
 
     #[test]
@@ -1240,9 +1382,9 @@ mod tests {
                 snapshot_type: SnapshotType::Full,
                 snapshot_path: PathBuf::new(),
                 mem_file_path: PathBuf::new(),
+                sync_snapshot_files: true,
             },
         )));
-        #[cfg(target_arch = "x86_64")]
         check_unsupported(preboot_request(VmmAction::SendCtrlAltDel));
         check_unsupported(preboot_request(VmmAction::UpdateMemoryHotplugSize(
             MemoryHotplugSizeUpdate {
@@ -1289,6 +1431,8 @@ mod tests {
         check_unsupported(runtime_request(VmmAction::ConfigureMetrics(
             MetricsConfig {
                 metrics_path: PathBuf::new(),
+                emit_id: false,
+                properties: None,
             },
         )));
         check_unsupported(runtime_request(VmmAction::SetVsockDevice(
@@ -1296,6 +1440,7 @@ mod tests {
                 vsock_id: Some(String::new()),
                 guest_cid: 0,
                 uds_path: String::new(),
+                dmb_size_mib: None,
             },
         )));
         check_unsupported(runtime_request(VmmAction::SetBalloonDevice(
@@ -1306,6 +1451,7 @@ mod tests {
                 vsock_id: Some(String::new()),
                 guest_cid: 0,
                 uds_path: String::new(),
+                dmb_size_mib: None,
             },
         )));
         check_unsupported(runtime_request(VmmAction::SetMmdsConfiguration(
@@ -1330,7 +1476,10 @@ mod tests {
                 resume_vm: false,
                 network_overrides: vec![],
                 vsock_override: None,
+                drive_overrides: vec![],
+                pmem_overrides: vec![],
                 clock_realtime: false,
+                huge_pages: SnapshotLoadHugePageConfig::Snapshot,
             },
         )));
         check_unsupported(runtime_request(VmmAction::SetEntropyDevice(
@@ -1338,6 +1487,9 @@ mod tests {
         )));
         check_unsupported(runtime_request(VmmAction::SetMemoryHotplugDevice(
             MemoryHotplugConfig::default(),
+        )));
+        check_unsupported(runtime_request(VmmAction::SetEnclaveConfig(
+            EnclaveConfig::default(),
         )));
     }
 }

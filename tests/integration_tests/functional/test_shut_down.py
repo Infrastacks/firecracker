@@ -4,16 +4,25 @@
 
 import platform
 
+import pytest
 from packaging import version
 
 from framework import utils
+from framework.utils_hugepages import HugePagesConfig
+from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
 
-def test_reboot(uvm_plain_any):
+# KVM-only: a guest reboot surfaces as a KVM_SYSTEM_EVENT exit, which enclave
+# vCPUs never produce. `test_enclave_poweroff` covers them instead.
+@pytest.mark.parametrize(
+    "huge_pages", [HugePagesConfig.NONE, HugePagesConfig.TRANSPARENT]
+)
+@pin_vm_backend(VM_BACKEND_KVM)
+def test_reboot(uvm, huge_pages):
     """
     Test reboot from guest.
     """
-    vm = uvm_plain_any
+    vm = uvm
     vm.spawn()
 
     # We don't need to monitor the memory for this test because we are
@@ -23,7 +32,7 @@ def test_reboot(uvm_plain_any):
     # Set up the microVM with 4 vCPUs, 256 MiB of RAM, 0 network ifaces, and
     # a root file system with the rw permission. The network interfaces is
     # added after we get a unique MAC and IP.
-    vm.basic_config(vcpu_count=4)
+    vm.basic_config(vcpu_count=4, huge_pages=huge_pages)
     vm.add_net_iface()
     vm.start()
 
@@ -34,11 +43,16 @@ def test_reboot(uvm_plain_any):
     # the instance.
     vm.ssh.run("reboot")
 
-    vm.mark_killed()
+    # `reboot` is handled by systemd, which stops all units before asking the
+    # kernel to reboot; a unit stuck on stop is only killed after
+    # DefaultTimeoutStopSec (90s). Firecracker exits only once the kernel
+    # actually reboots (reboot=k), so allow 120s like test_send_ctrl_alt_del.
+    vm.mark_killed(timeout=120)
 
-    # Consume existing metrics
+    # The exit writes one more datapoint, after any the periodic 60s flush wrote while the
+    # shutdown took its time.
     datapoints = vm.get_all_metrics()
-    assert len(datapoints) == 2
+    assert len(datapoints) >= 2
 
     if platform.machine() != "x86_64":
         message = (

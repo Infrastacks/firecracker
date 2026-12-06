@@ -16,6 +16,7 @@ use crate::devices::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
 use crate::devices::virtio::test_utils::{VirtQueue as GuestQ, default_interrupt};
 use crate::devices::virtio::transport::VirtioInterrupt;
 use crate::devices::virtio::vsock::device::{RXQ_INDEX, TXQ_INDEX};
+use crate::devices::virtio::vsock::metrics::VsockDeviceMetrics;
 use crate::devices::virtio::vsock::packet::VSOCK_PKT_HDR_SIZE;
 use crate::devices::virtio::vsock::{
     Vsock, VsockBackend, VsockChannel, VsockEpollListener, VsockError,
@@ -27,11 +28,11 @@ use crate::vstate::memory::{GuestAddress, GuestMemoryMmap};
 pub struct TestBackend {
     pub evfd: EventFd,
     pub rx_err: Option<VsockError>,
-    pub tx_err: Option<VsockError>,
     pub pending_rx: bool,
     pub rx_ok_cnt: usize,
     pub tx_ok_cnt: usize,
     pub evset: Option<EventSet>,
+    pub metrics: Arc<VsockDeviceMetrics>,
 }
 
 impl TestBackend {
@@ -39,19 +40,16 @@ impl TestBackend {
         Self {
             evfd: EventFd::new(libc::EFD_NONBLOCK).unwrap(),
             rx_err: None,
-            tx_err: None,
             pending_rx: false,
             rx_ok_cnt: 0,
             tx_ok_cnt: 0,
             evset: None,
+            metrics: Arc::new(VsockDeviceMetrics::default()),
         }
     }
 
     pub fn set_rx_err(&mut self, err: Option<VsockError>) {
         self.rx_err = err;
-    }
-    pub fn set_tx_err(&mut self, err: Option<VsockError>) {
-        self.tx_err = err;
     }
     pub fn set_pending_rx(&mut self, prx: bool) {
         self.pending_rx = prx;
@@ -65,7 +63,11 @@ impl Default for TestBackend {
 }
 
 impl VsockChannel for TestBackend {
-    fn recv_pkt(&mut self, pkt: &mut VsockPacketRx) -> Result<(), VsockError> {
+    fn recv_pkt(
+        &mut self,
+        mem: &GuestMemoryMmap,
+        pkt: &mut VsockPacketRx,
+    ) -> Result<(), VsockError> {
         let cool_buf = [0xDu8, 0xE, 0xA, 0xD, 0xB, 0xE, 0xE, 0xF];
         match self.rx_err.take() {
             None => {
@@ -74,7 +76,7 @@ impl VsockChannel for TestBackend {
                     let buf: Vec<u8> = (0..buf_size)
                         .map(|i| cool_buf[i as usize % cool_buf.len()])
                         .collect();
-                    pkt.read_at_offset_from(&mut buf.as_slice(), 0, buf_size)
+                    pkt.read_at_offset_from(mem, &mut buf.as_slice(), 0, buf_size)
                         .unwrap();
                 }
                 self.rx_ok_cnt += 1;
@@ -84,14 +86,8 @@ impl VsockChannel for TestBackend {
         }
     }
 
-    fn send_pkt(&mut self, _pkt: &VsockPacketTx) -> Result<(), VsockError> {
-        match self.tx_err.take() {
-            None => {
-                self.tx_ok_cnt += 1;
-                Ok(())
-            }
-            Some(err) => Err(err),
-        }
+    fn send_pkt(&mut self, _pkt: &VsockPacketTx) {
+        self.tx_ok_cnt += 1;
     }
 
     fn has_pending_rx(&self) -> bool {
@@ -113,7 +109,17 @@ impl VsockEpollListener for TestBackend {
         self.evset = Some(evset);
     }
 }
-impl VsockBackend for TestBackend {}
+impl VsockBackend for TestBackend {
+    fn activate(&mut self) -> Result<(), VsockError> {
+        Ok(())
+    }
+
+    fn reset(&mut self) {}
+
+    fn metrics(&self) -> Arc<VsockDeviceMetrics> {
+        self.metrics.clone()
+    }
+}
 
 #[derive(Debug)]
 pub struct TestContext {
@@ -129,10 +135,14 @@ impl TestContext {
         const CID: u64 = 52;
         const MEM_SIZE: usize = 1024 * 1024 * 128;
         let mem = single_region_mem(MEM_SIZE);
-        let mut device = Vsock::new(CID, TestBackend::new()).unwrap();
-        for q in device.queues_mut() {
-            q.ready = true;
-            q.size = q.max_size;
+
+        let backend = TestBackend::new();
+        let metrics = backend.metrics.clone();
+        let mut device = Vsock::new(CID, backend, metrics).unwrap();
+
+        for q in &mut device.queues {
+            q.config.ready = true;
+            q.config.size = q.config.max_size;
         }
         Self {
             cid: CID,
@@ -176,11 +186,13 @@ impl TestContext {
         // the memory is write-only.
 
         let queues = vec![rxvq, txvq, evvq];
+        let backend = TestBackend::new();
+        let metrics = backend.metrics.clone();
         EventHandlerContext {
             guest_rxvq,
             guest_txvq,
             guest_evvq,
-            device: Vsock::with_queues(self.cid, TestBackend::new(), queues).unwrap(),
+            device: Vsock::with_queues(self.cid, backend, queues, metrics).unwrap(),
         }
     }
 }

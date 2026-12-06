@@ -6,11 +6,18 @@ import platform
 
 import pytest
 
+from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
+
 
 def max_devices(uvm):
     """
     Returns the maximum number of devices supported by the platform.
     """
+    if uvm.backend.is_enclave:
+        # Nitro Enclaves support up to 32 devices.
+        return 32
+
     if uvm.pci_enabled:
         # On PCI, we only have one bus, so 32 minus the bus itself
         return 31
@@ -18,9 +25,9 @@ def max_devices(uvm):
     match platform.machine():
         case "aarch64":
             # On aarch64, IRQs are available from 32 to 127. We always use one IRQ each for
-            # the VMGenID, VMClock, RTC and serial devices, so the maximum number of devices
-            # supported at the same time is 92.
-            return 92
+            # the VMGenID, VMClock, RTC, serial and PL061 GPIO devices, so the maximum number
+            # of devices supported at the same time is 91.
+            return 91
         case "x86_64":
             # IRQs are available from 5 to 23. We always use one IRQ for VMGenID and VMClock
             # devices, so the maximum number of devices supported at the same time is 17.
@@ -29,16 +36,16 @@ def max_devices(uvm):
             raise ValueError("Unknown platform")
 
 
-def test_attach_maximum_devices(uvm_plain_any):
+def test_attach_maximum_devices(uvm):
     """
     Test attaching maximum number of devices to the microVM.
     """
-    test_microvm = uvm_plain_any
+    test_microvm = uvm
     test_microvm.memory_monitor = None
     test_microvm.spawn()
 
-    # The default 256mib is not enough for 94 ssh connections on aarch64.
-    test_microvm.basic_config(mem_size_mib=512)
+    mem_size_mib = 1024
+    test_microvm.basic_config(mem_size_mib=mem_size_mib)
 
     max_devices_attached = max_devices(test_microvm)
     # Add (`MAX_DEVICES_ATTACHED` - 1) devices because the rootfs
@@ -53,11 +60,16 @@ def test_attach_maximum_devices(uvm_plain_any):
         test_microvm.ssh_iface(i).check_output("sync")
 
 
-def test_attach_too_many_devices(uvm_plain):
+@pin_vm_backend(VM_BACKEND_KVM)
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_attach_too_many_devices(uvm):
     """
     Test attaching to a microVM more devices than available IRQs.
+
+    KVM-only: the over-limit failure mode on enclaves depends on the NE
+    host slot pool, which is shared host-wide and not deterministic in CI.
     """
-    test_microvm = uvm_plain
+    test_microvm = uvm
     test_microvm.memory_monitor = None
     test_microvm.spawn()
 

@@ -13,10 +13,11 @@ use super::queue::{InvalidAvailIdx, QueueError};
 use super::transport::mmio::IrqTrigger;
 use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceType};
 use crate::devices::virtio::generated::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
-use crate::devices::virtio::queue::Queue;
+use crate::devices::virtio::queue::{Queue, QueueConfig};
 use crate::devices::virtio::transport::mmio::MmioTransport;
 use crate::snapshot::Persist;
 use crate::vstate::memory::{GuestAddress, GuestMemoryMmap};
+use crate::vstate::memory_slice::{GuestMemorySlice, GuestMemorySliceMut};
 
 /// Errors thrown during restoring virtio state.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -73,12 +74,12 @@ impl Persist<'_> for Queue {
 
     fn save(&self) -> Self::State {
         QueueState {
-            max_size: self.max_size,
-            size: self.size,
-            ready: self.ready,
-            desc_table: self.desc_table_address.0,
-            avail_ring: self.avail_ring_address.0,
-            used_ring: self.used_ring_address.0,
+            max_size: self.config.max_size,
+            size: self.config.size,
+            ready: self.config.ready,
+            desc_table: self.config.desc_table_address.0,
+            avail_ring: self.config.avail_ring_address.0,
+            used_ring: self.config.used_ring_address.0,
             next_avail: self.next_avail,
             next_used: self.next_used,
             num_added: self.num_added,
@@ -90,23 +91,25 @@ impl Persist<'_> for Queue {
         state: &Self::State,
     ) -> Result<Self, Self::Error> {
         let mut queue = Queue {
-            max_size: state.max_size,
-            size: state.size,
-            ready: state.ready,
-            desc_table_address: GuestAddress(state.desc_table),
-            avail_ring_address: GuestAddress(state.avail_ring),
-            used_ring_address: GuestAddress(state.used_ring),
+            config: QueueConfig {
+                max_size: state.max_size,
+                size: state.size,
+                ready: state.ready,
+                desc_table_address: GuestAddress(state.desc_table),
+                avail_ring_address: GuestAddress(state.avail_ring),
+                used_ring_address: GuestAddress(state.used_ring),
+            },
 
-            desc_table_ptr: std::ptr::null(),
-            avail_ring_ptr: std::ptr::null_mut(),
-            used_ring_ptr: std::ptr::null_mut(),
+            desc_table: GuestMemorySlice::UNRESOLVED,
+            avail_ring: GuestMemorySlice::UNRESOLVED,
+            used_ring: GuestMemorySliceMut::UNRESOLVED,
 
             next_avail: state.next_avail,
             next_used: state.next_used,
             uses_notif_suppression: false,
             num_added: state.num_added,
         };
-        if constructor_args.is_activated {
+        if constructor_args.is_activated && queue.config.ready {
             queue.initialize(&constructor_args.mem)?;
         }
         Ok(queue)
@@ -130,12 +133,15 @@ pub struct VirtioDeviceState {
 
 impl VirtioDeviceState {
     /// Construct the virtio state of a device.
-    pub fn from_device(device: &dyn VirtioDevice) -> Self {
+    pub fn from_device<'a>(
+        device: &dyn VirtioDevice,
+        queues: impl IntoIterator<Item = &'a Queue>,
+    ) -> Self {
         VirtioDeviceState {
             device_type: device.device_type(),
             avail_features: device.avail_features(),
             acked_features: device.acked_features(),
-            queues: device.queues().iter().map(Persist::save).collect(),
+            queues: queues.into_iter().map(Persist::save).collect(),
             activated: device.is_activated(),
         }
     }
@@ -153,9 +159,21 @@ impl VirtioDeviceState {
         // - right device type,
         // - acked features is a subset of available ones,
         // - right number of queues,
+        // - right queue max size, before restoring resolves rings of up to that size.
         if self.device_type != expected_device_type
             || (self.acked_features & !self.avail_features) != 0
             || self.queues.len() != expected_num_queues
+            || self
+                .queues
+                .iter()
+                .any(|q| q.max_size != expected_queue_max_size)
+        {
+            return Err(PersistError::InvalidInput);
+        }
+
+        if self.activated
+            && self.device_type != VirtioDeviceType::Block
+            && self.queues.iter().any(|queue| !queue.ready)
         {
             return Err(PersistError::InvalidInput);
         }
@@ -165,8 +183,7 @@ impl VirtioDeviceState {
             mem: mem.clone(),
             is_activated: self.activated,
         };
-        let queues: Vec<Queue> = self
-            .queues
+        self.queues
             .iter()
             .map(|queue_state| {
                 Queue::restore(queue_construction_args.clone(), queue_state)
@@ -178,15 +195,7 @@ impl VirtioDeviceState {
                     })
                     .map_err(PersistError::QueueConstruction)
             })
-            .collect::<Result<_, _>>()?;
-
-        for q in &queues {
-            // Sanity check queue size and queue max size.
-            if q.max_size != expected_queue_max_size {
-                return Err(PersistError::InvalidInput);
-            }
-        }
-        Ok(queues)
+            .collect()
     }
 }
 
@@ -268,6 +277,7 @@ mod tests {
     use crate::devices::virtio::test_utils::default_mem;
     use crate::devices::virtio::transport::mmio::tests::DummyDevice;
     use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend};
+    use crate::test_utils::single_region_mem_dirty_tracking;
 
     const DEFAULT_QUEUE_MAX_SIZE: u16 = 256;
     impl Default for QueueState {
@@ -333,6 +343,7 @@ mod tests {
         // Invalid max queue size.
         let bad_q = QueueState {
             max_size: max_size + 1,
+            ready: true,
             ..Default::default()
         };
         state.queues = vec![bad_q];
@@ -340,9 +351,30 @@ mod tests {
             .build_queues_checked(&mem, VirtioDeviceType::Net, state.queues.len(), max_size)
             .unwrap_err();
 
+        // Invalid max queue size, with rings too large to track dirty pages for: the size
+        // check comes first, so restoring fails rather than panics.
+        let bad_q = QueueState {
+            max_size: 32768,
+            size: 32768,
+            ready: true,
+            ..Default::default()
+        };
+        state.queues = vec![bad_q];
+        state.activated = true;
+        state
+            .build_queues_checked(
+                &single_region_mem_dirty_tracking(0x100000),
+                VirtioDeviceType::Net,
+                state.queues.len(),
+                max_size,
+            )
+            .unwrap_err();
+        state.activated = false;
+
         // Invalid: size > max.
         let bad_q = QueueState {
             size: max_size + 1,
+            ready: true,
             ..Default::default()
         };
         state.queues = vec![bad_q];
@@ -365,8 +397,14 @@ mod tests {
         let mem = default_mem();
 
         let mut queue = Queue::new(128);
-        queue.ready = true;
-        queue.size = queue.max_size;
+        queue.config.ready = true;
+        queue.config.size = queue.config.max_size;
+        queue.config.desc_table_address = GuestAddress(0x1000);
+        queue.config.avail_ring_address = GuestAddress(0x2000);
+        queue.config.used_ring_address = GuestAddress(0x3000);
+        queue.next_avail = Wrapping(5);
+        queue.next_used = Wrapping(3);
+        queue.num_added = Wrapping(2);
         queue.initialize(&mem).unwrap();
 
         let queue_state = queue.save();
@@ -379,14 +417,22 @@ mod tests {
         let restored_state = bitcode::deserialize(&serialized_data).unwrap();
         let restored_queue = Queue::restore(ca, &restored_state).unwrap();
 
-        assert_eq!(restored_queue, queue);
+        assert_eq!(restored_queue.save(), queue_state);
+        assert_eq!(restored_queue.next_avail, Wrapping(5));
+        assert_eq!(restored_queue.next_used, Wrapping(3));
+        assert_eq!(restored_queue.num_added, Wrapping(2));
+        // The rings were resolved again, at the same places in the same memory.
+        assert_eq!(restored_queue.desc_table, queue.desc_table);
+        assert_eq!(restored_queue.avail_ring, queue.avail_ring);
+        assert_eq!(*restored_queue.used_ring, *queue.used_ring);
     }
 
     #[test]
     fn test_virtio_device_state_serde() {
         let dummy = DummyDevice::new();
+        let queues = [Queue::new(16), Queue::new(32)];
 
-        let state = VirtioDeviceState::from_device(&dummy);
+        let state = VirtioDeviceState::from_device(&dummy, &queues);
         let serialized_data = bitcode::serialize(&state).unwrap();
 
         let restored_state: VirtioDeviceState = bitcode::deserialize(&serialized_data).unwrap();
@@ -482,8 +528,11 @@ mod tests {
         temp_uds_path.remove().unwrap();
         let uds_path = String::from(temp_uds_path.as_path().to_str().unwrap());
         let backend = VsockUnixBackend::new(guest_cid, uds_path).unwrap();
-        let vsock = Vsock::new(guest_cid, backend).unwrap();
-        let vsock = Arc::new(Mutex::new(vsock));
+
+        let backend_metrics = backend.metrics.clone();
+        let vsock = Arc::new(Mutex::new(
+            Vsock::new(guest_cid, backend, backend_metrics).unwrap(),
+        ));
         let mmio_transport =
             MmioTransport::new(mem.clone(), interrupt.clone(), vsock.clone(), false);
 

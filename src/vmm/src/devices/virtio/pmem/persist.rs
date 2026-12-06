@@ -4,17 +4,16 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use vm_memory::GuestAddress;
 
 use super::device::{ConfigSpace, Pmem, PmemError};
-use crate::devices::virtio::device::{DeviceState, VirtioDeviceType};
+use crate::devices::virtio::device::VirtioDeviceType;
 use crate::devices::virtio::persist::{PersistError as VirtioStateError, VirtioDeviceState};
 use crate::devices::virtio::pmem::{PMEM_NUM_QUEUES, PMEM_QUEUE_SIZE};
 use crate::rate_limiter::RateLimiter;
 use crate::rate_limiter::persist::RateLimiterState;
 use crate::snapshot::Persist;
 use crate::vmm_config::pmem::PmemConfig;
-use crate::vstate::memory::{GuestMemoryMmap, GuestRegionMmap};
+use crate::vstate::memory::GuestMemoryMmap;
 use crate::vstate::vm::{KvmVm, VmError};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,7 +49,7 @@ impl<'a> Persist<'a> for Pmem {
 
     fn save(&self) -> Self::State {
         PmemState {
-            virtio_state: VirtioDeviceState::from_device(self),
+            virtio_state: VirtioDeviceState::from_device(self, &self.queues),
             config_space: self.guest_region.config_space,
             config: self.config.clone(),
             rate_limiter_state: self.rate_limiter.save(),
@@ -84,6 +83,7 @@ impl<'a> Persist<'a> for Pmem {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
@@ -95,7 +95,7 @@ mod tests {
     fn test_persistence() {
         // We create the backing file here so that it exists for the whole lifetime of the test.
         let dummy_file = TempFile::new().unwrap();
-        dummy_file.as_file().set_len(0x20_0000);
+        dummy_file.as_file().set_len(0x20_0000).unwrap();
         let dummy_path = dummy_file.as_path().to_str().unwrap().to_string();
         let config = PmemConfig {
             id: "1".into(),
@@ -136,5 +136,40 @@ mod tests {
         );
         assert!(!restored_pmem.is_activated());
         assert_eq!(restored_pmem.config, pmem_state.config);
+    }
+
+    #[test]
+    fn test_restore_rejects_mismatched_config_space_size() {
+        let dummy_file = TempFile::new().unwrap();
+        dummy_file.as_file().set_len(0x20_0000).unwrap();
+        let dummy_path = dummy_file.as_path().to_str().unwrap().to_string();
+        let config = PmemConfig {
+            id: "1".into(),
+            path_on_host: dummy_path,
+            root_device: true,
+            read_only: false,
+            ..Default::default()
+        };
+        let guest_mem = default_mem();
+        let vm = Arc::new(setup_vm());
+        let pmem = Pmem::new(vm.clone(), config).unwrap();
+
+        let mut pmem_state = pmem.save();
+        drop(pmem);
+
+        pmem_state.config_space.size += Pmem::ALIGNMENT;
+
+        let err = Pmem::restore(
+            PmemConstructorArgs {
+                mem: &guest_mem,
+                vm: vm.clone(),
+            },
+            &pmem_state,
+        )
+        .unwrap_err();
+        assert_matches!(
+            err,
+            PmemPersistError::Pmem(PmemError::RestoredSizeMismatch(_, _))
+        );
     }
 }

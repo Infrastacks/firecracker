@@ -20,12 +20,12 @@ use vm_allocator::AllocPolicy;
 use crate::EventManager;
 use crate::arch::BOOT_DEVICE_MEM_START;
 #[cfg(target_arch = "aarch64")]
-use crate::arch::{RTC_MEM_START, SERIAL_MEM_START};
+use crate::arch::{GPIO_PL061_MEM_START, RTC_MEM_START, SERIAL_MEM_START};
 #[cfg(target_arch = "aarch64")]
-use crate::devices::legacy::{RTCDevice, SerialDevice};
+use crate::devices::legacy::{PL061Device, RTCDevice, SerialDevice};
 use crate::devices::pseudo::BootTimer;
 use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceId, VirtioDeviceType};
-use crate::devices::virtio::transport::mmio::MmioTransport;
+use crate::devices::virtio::transport::mmio::{IrqTrigger, MmioTransport};
 #[cfg(target_arch = "x86_64")]
 use crate::logger::debug;
 use crate::vstate::bus::{Bus, BusError};
@@ -39,6 +39,8 @@ use crate::vstate::vm::KvmVm;
 pub enum MmioError {
     /// Failed to allocate requested resource: {0}
     Allocator(#[from] vm_allocator::Error),
+    /// Device {0} sets dmb_size_mib, which this transport does not support
+    DmbNotSupported(String),
     /// Failed to insert device on the bus: {0}
     BusInsert(#[from] BusError),
     /// Failed to allocate requested resourc: {0}
@@ -52,7 +54,7 @@ pub enum MmioError {
     /// Failed to register irqfd: {0}
     RegisterIrqFd(kvm_ioctls::Error),
     #[cfg(target_arch = "x86_64")]
-    /// Failed to create AML code for device
+    /// Failed to create AML code for device: {0}
     AmlError(#[from] aml::AmlError),
 }
 
@@ -121,17 +123,9 @@ pub struct MMIODevice<T> {
 
 /// Manages the complexities of registering a MMIO device.
 #[derive(Debug, Default)]
-pub struct MMIODeviceManager {
+pub struct MMIOVirtioDevices {
     /// VirtIO devices using an MMIO transport layer
     pub(crate) virtio_devices: HashMap<VirtioDeviceId, MMIODevice<MmioTransport>>,
-    /// Boot timer device
-    pub(crate) boot_timer: Option<MMIODevice<BootTimer>>,
-    #[cfg(target_arch = "aarch64")]
-    /// Real-Time clock on Aarch64 platforms
-    pub(crate) rtc: Option<MMIODevice<RTCDevice>>,
-    #[cfg(target_arch = "aarch64")]
-    /// Serial device on Aarch64 platforms
-    pub(crate) serial: Option<MMIODevice<SerialDevice>>,
     #[cfg(target_arch = "x86_64")]
     // We create the AML byte code for every VirtIO device in the order we build
     // it, so that we ensure the root block device is appears first in the DSDT.
@@ -143,10 +137,38 @@ pub struct MMIODeviceManager {
     pub(crate) dsdt_data: Vec<u8>,
 }
 
-impl MMIODeviceManager {
-    /// Create a new DeviceManager handling mmio devices (virtio net, block).
-    pub fn new() -> MMIODeviceManager {
+impl MMIOVirtioDevices {
+    /// Create a new manager for virtio devices using the MMIO transport.
+    pub fn new() -> MMIOVirtioDevices {
         Default::default()
+    }
+
+    /// Attach a VirtioDevice using the MMIO transport.
+    pub(crate) fn attach_mmio_virtio_device(
+        &mut self,
+        vm: &KvmVm,
+        id: String,
+        device: Arc<Mutex<dyn VirtioDevice>>,
+        cmdline: &mut kernel_cmdline::Cmdline,
+        event_manager: &mut EventManager,
+        is_vhost_user: bool,
+    ) -> Result<(), MmioError> {
+        if device
+            .lock()
+            .expect("Poisoned lock")
+            .dmb_size_mib()
+            .is_some()
+        {
+            return Err(MmioError::DmbNotSupported(id));
+        }
+
+        let interrupt = Arc::new(IrqTrigger::new());
+        // The device mutex mustn't be locked here otherwise it will deadlock.
+        let device =
+            MmioTransport::new(vm.guest_memory().clone(), interrupt, device, is_vhost_user);
+        self.register_mmio_virtio_for_boot(vm, id, device, event_manager, cmdline)?;
+
+        Ok(())
     }
 
     /// Allocates resources for a new device to be added.
@@ -190,7 +212,10 @@ impl MMIODeviceManager {
             let mmio_device = device.inner.lock().expect("Poisoned lock");
             let locked_device = mmio_device.locked_device();
             identifier = (locked_device.device_type(), device_id);
-            for (i, queue_evt) in locked_device.queue_events().iter().enumerate() {
+            for i in 0..locked_device.num_queues() {
+                let queue_evt = locked_device
+                    .queue_event(i)
+                    .expect("queue event must exist for each advertised queue");
                 let io_addr = IoEventAddress::Mmio(
                     device.resources.addr + u64::from(crate::devices::virtio::NOTIFY_REG_OFFSET),
                 );
@@ -270,6 +295,121 @@ impl MMIODeviceManager {
         Ok(())
     }
 
+    /// Gets the specified device.
+    pub fn get_virtio_device(
+        &self,
+        device_type: VirtioDeviceType,
+        device_id: &str,
+    ) -> Option<&MMIODevice<MmioTransport>> {
+        self.virtio_devices
+            .get(&(device_type, device_id.to_string()))
+    }
+
+    pub(crate) fn get_device(
+        &self,
+        device_type: VirtioDeviceType,
+        device_id: &str,
+    ) -> Option<Arc<Mutex<dyn VirtioDevice>>> {
+        self.get_virtio_device(device_type, device_id)
+            .map(|device| device.inner.lock().expect("Poisoned lock").device())
+    }
+
+    /// Run fn for each registered virtio device.
+    pub fn for_each_virtio_mmio_device<F, E: Debug>(&self, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(&VirtioDeviceType, &String, &MMIODevice<MmioTransport>) -> Result<(), E>,
+    {
+        for ((device_type, device_id), mmio_device) in &self.virtio_devices {
+            f(device_type, device_id, mmio_device)?;
+        }
+        Ok(())
+    }
+
+    pub fn for_each_virtio_device(&self, mut f: impl FnMut(VirtioDeviceType, &dyn VirtioDevice)) {
+        for ((device_type, _), virtio_device) in &self.virtio_devices {
+            let device_arc = virtio_device.inner.lock().expect("Poisoned lock").device();
+            let virtio_device = device_arc.lock().expect("Poisoned lock");
+            f(*device_type, &*virtio_device);
+        }
+    }
+
+    pub(crate) fn for_each_virtio_device_mut(
+        &self,
+        mut f: impl FnMut(VirtioDeviceType, &mut dyn VirtioDevice),
+    ) {
+        for ((device_type, _), virtio_device) in &self.virtio_devices {
+            let device_arc = virtio_device.inner.lock().expect("Poisoned lock").device();
+            let mut virtio_device = device_arc.lock().expect("Poisoned lock");
+            f(*device_type, &mut *virtio_device);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn append_aml_bytes(&self, dsdt_data: &mut Vec<u8>) -> Result<(), aml::AmlError> {
+        dsdt_data.extend_from_slice(&self.dsdt_data);
+        Ok(())
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn virtio_device_info(&self) -> Vec<&MMIODeviceInfo> {
+        let mut device_info = Vec::new();
+        for dev in self.virtio_devices.values() {
+            device_info.push(&dev.resources);
+        }
+        device_info
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct MMIOPlatformDevices {
+    /// Boot timer device
+    pub(crate) boot_timer: Option<MMIODevice<BootTimer>>,
+    #[cfg(target_arch = "aarch64")]
+    /// Real-Time clock on Aarch64 platforms
+    pub(crate) rtc: Option<MMIODevice<RTCDevice>>,
+    #[cfg(target_arch = "aarch64")]
+    /// Serial device on Aarch64 platforms
+    pub(crate) serial: Option<MMIODevice<SerialDevice>>,
+    #[cfg(target_arch = "aarch64")]
+    /// PL061 GPIO controller on Aarch64 platforms
+    pub(crate) gpio_pl061: Option<MMIODevice<PL061Device>>,
+}
+
+impl MMIOPlatformDevices {
+    /// Create a new manager for MMIO platform devices.
+    pub fn new() -> Self {
+        Default::default()
+    }
+
+    /// Register a boot timer device.
+    pub fn register_mmio_boot_timer(
+        &mut self,
+        mmio_bus: &Bus,
+        boot_timer: Arc<Mutex<BootTimer>>,
+    ) -> Result<(), MmioError> {
+        // Attach a new boot timer device.
+        let device_info = MMIODeviceInfo {
+            addr: BOOT_DEVICE_MEM_START,
+            len: MMIO_LEN,
+            gsi: None,
+        };
+
+        let device = MMIODevice {
+            resources: device_info,
+            inner: boot_timer,
+            sub_id: None,
+        };
+
+        mmio_bus.insert(
+            device.inner.clone(),
+            device.resources.addr,
+            device.resources.len,
+        )?;
+        self.boot_timer = Some(device);
+
+        Ok(())
+    }
+
     #[cfg(target_arch = "aarch64")]
     /// Register an early console at the specified MMIO configuration if given as parameter,
     /// otherwise allocate a new MMIO resources for it.
@@ -282,6 +422,9 @@ impl MMIODeviceManager {
         // Create a new MMIODeviceInfo object on boot path or unwrap the
         // existing object on restore path.
         let device_info = if let Some(device_info) = device_info_opt {
+            vm.resource_allocator()
+                .gsi_legacy_allocator
+                .allocate_id_at(device_info.gsi.ok_or(MmioError::InvalidIrqConfig)?)?;
             device_info
         } else {
             let gsi = vm.resource_allocator().allocate_gsi_legacy(1)?;
@@ -342,6 +485,9 @@ impl MMIODeviceManager {
         // Create a new MMIODeviceInfo object on boot path or unwrap the
         // existing object on restore path.
         let device_info = if let Some(device_info) = device_info_opt {
+            vm.resource_allocator()
+                .gsi_legacy_allocator
+                .allocate_id_at(device_info.gsi.ok_or(MmioError::InvalidIrqConfig)?)?;
             device_info
         } else {
             let gsi = vm.resource_allocator().allocate_gsi_legacy(1)?;
@@ -367,71 +513,50 @@ impl MMIODeviceManager {
         Ok(())
     }
 
-    /// Register a boot timer device.
-    pub fn register_mmio_boot_timer(
+    #[cfg(target_arch = "aarch64")]
+    /// Create and register a MMIO PL061 GPIO device at the specified MMIO configuration if
+    /// given as parameter, otherwise allocate a new MMIO resources for it.
+    pub fn register_mmio_gpio_pl061(
         &mut self,
-        mmio_bus: &Bus,
-        boot_timer: Arc<Mutex<BootTimer>>,
+        vm: &KvmVm,
+        gpio_pl061: Arc<Mutex<PL061Device>>,
+        device_info_opt: Option<MMIODeviceInfo>,
     ) -> Result<(), MmioError> {
-        // Attach a new boot timer device.
-        let device_info = MMIODeviceInfo {
-            addr: BOOT_DEVICE_MEM_START,
-            len: MMIO_LEN,
-            gsi: None,
+        // Create a new MMIODeviceInfo object on boot path or unwrap the
+        // existing object on restore path.
+        let device_info = if let Some(device_info) = device_info_opt {
+            vm.resource_allocator()
+                .gsi_legacy_allocator
+                .allocate_id_at(device_info.gsi.ok_or(MmioError::InvalidIrqConfig)?)?;
+            device_info
+        } else {
+            let gsi = vm.resource_allocator().allocate_gsi_legacy(1)?;
+            MMIODeviceInfo {
+                addr: GPIO_PL061_MEM_START,
+                len: MMIO_LEN,
+                gsi: Some(gsi[0]),
+            }
         };
+
+        vm.register_irq(
+            &gpio_pl061.lock().expect("Poisoned lock").interrupt_evt,
+            device_info.gsi.ok_or(MmioError::InvalidIrqConfig)?,
+        )
+        .map_err(MmioError::RegisterIrqFd)?;
 
         let device = MMIODevice {
             resources: device_info,
-            inner: boot_timer,
+            inner: gpio_pl061,
             sub_id: None,
         };
 
-        mmio_bus.insert(
+        vm.common.mmio_bus.insert(
             device.inner.clone(),
             device.resources.addr,
             device.resources.len,
         )?;
-        self.boot_timer = Some(device);
-
+        self.gpio_pl061 = Some(device);
         Ok(())
-    }
-
-    /// Gets the specified device.
-    pub fn get_virtio_device(
-        &self,
-        device_type: VirtioDeviceType,
-        device_id: &str,
-    ) -> Option<&MMIODevice<MmioTransport>> {
-        self.virtio_devices
-            .get(&(device_type, device_id.to_string()))
-    }
-
-    /// Run fn for each registered virtio device.
-    pub fn for_each_virtio_mmio_device<F, E: Debug>(&self, mut f: F) -> Result<(), E>
-    where
-        F: FnMut(&VirtioDeviceType, &String, &MMIODevice<MmioTransport>) -> Result<(), E>,
-    {
-        for ((device_type, device_id), mmio_device) in &self.virtio_devices {
-            f(device_type, device_id, mmio_device)?;
-        }
-        Ok(())
-    }
-
-    pub fn for_each_virtio_device(&self, mut f: impl FnMut(VirtioDeviceType, &dyn VirtioDevice)) {
-        for ((device_type, _), virtio_device) in &self.virtio_devices {
-            let device_arc = virtio_device.inner.lock().expect("Poisoned lock").device();
-            let virtio_device = device_arc.lock().expect("Poisoned lock");
-            f(*device_type, &*virtio_device);
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    pub fn virtio_device_info(&self) -> Vec<&MMIODeviceInfo> {
-        let mut device_info = Vec::new();
-        for (_, dev) in self.virtio_devices.iter() {
-            device_info.push(&dev.resources);
-        }
-        device_info
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -442,6 +567,11 @@ impl MMIODeviceManager {
     #[cfg(target_arch = "aarch64")]
     pub fn serial_device_info(&self) -> Option<&MMIODeviceInfo> {
         self.serial.as_ref().map(|device| &device.resources)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn gpio_pl061_device_info(&self) -> Option<&MMIODeviceInfo> {
+        self.gpio_pl061.as_ref().map(|device| &device.resources)
     }
 }
 
@@ -457,7 +587,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::devices::virtio::ActivateError;
     use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceType};
-    use crate::devices::virtio::queue::Queue;
+    use crate::devices::virtio::queue::{Queue, QueueConfig};
     use crate::devices::virtio::transport::VirtioInterrupt;
     use crate::devices::virtio::transport::mmio::IrqTrigger;
     use crate::test_utils::multi_region_mem_raw;
@@ -467,7 +597,7 @@ pub(crate) mod tests {
 
     const QUEUE_SIZES: &[u16] = &[64];
 
-    impl MMIODeviceManager {
+    impl MMIOVirtioDevices {
         pub(crate) fn register_virtio_test_device(
             &mut self,
             vm: &KvmVm,
@@ -545,16 +675,20 @@ pub(crate) mod tests {
 
         fn set_acked_features(&mut self, _: u64) {}
 
-        fn queues(&self) -> &[Queue] {
-            &self.queues
+        fn num_queues(&self) -> usize {
+            self.queues.len()
         }
 
-        fn queues_mut(&mut self) -> &mut [Queue] {
-            &mut self.queues
+        fn queue_config(&self, index: usize) -> Option<&QueueConfig> {
+            self.queues.get(index).map(|queue| &queue.config)
         }
 
-        fn queue_events(&self) -> &[EventFd] {
-            &self.queue_evts
+        fn queue_config_mut(&mut self, index: usize) -> Option<&mut QueueConfig> {
+            self.queues.get_mut(index).map(|queue| &mut queue.config)
+        }
+
+        fn queue_event(&self, index: usize) -> Option<&EventFd> {
+            self.queue_evts.get(index)
         }
 
         fn interrupt_trigger(&self) -> &dyn VirtioInterrupt {
@@ -566,9 +700,8 @@ pub(crate) mod tests {
             let _ = value;
         }
 
-        fn read_config(&self, offset: u64, data: &mut [u8]) {
-            let _ = offset;
-            let _ = data;
+        fn config_as_bytes(&self) -> &[u8] {
+            &[]
         }
 
         fn write_config(&mut self, offset: u64, data: &[u8]) {
@@ -587,6 +720,22 @@ pub(crate) mod tests {
         fn is_activated(&self) -> bool {
             false
         }
+
+        fn deactivate(&mut self) {}
+
+        fn _reset(&mut self) -> bool {
+            false
+        }
+
+        fn reset_queues(&mut self) {
+            self.queues.iter_mut().for_each(Queue::reset);
+        }
+
+        fn commit_dirty(&self) {
+            for queue in &self.queues {
+                queue.commit_dirty();
+            }
+        }
     }
 
     #[test]
@@ -598,7 +747,7 @@ pub(crate) mod tests {
         let kvm = Kvm::new(vec![]).expect("Cannot create Kvm");
         let mut vm = KvmVm::new(kvm).unwrap();
         vm.register_dram_memory_regions(guest_mem).unwrap();
-        let mut device_manager = MMIODeviceManager::new();
+        let mut device_manager = MMIOVirtioDevices::new();
 
         let mut cmdline = kernel_cmdline::Cmdline::new(4096).unwrap();
         let dummy = Arc::new(Mutex::new(DummyDevice::new()));
@@ -652,7 +801,7 @@ pub(crate) mod tests {
         let kvm = Kvm::new(vec![]).expect("Cannot create Kvm");
         let mut vm = KvmVm::new(kvm).unwrap();
         vm.register_dram_memory_regions(guest_mem).unwrap();
-        let mut device_manager = MMIODeviceManager::new();
+        let mut device_manager = MMIOVirtioDevices::new();
 
         let mut cmdline = kernel_cmdline::Cmdline::new(4096).unwrap();
         #[cfg(target_arch = "x86_64")]
@@ -696,7 +845,7 @@ pub(crate) mod tests {
     fn test_dummy_device() {
         let dummy = DummyDevice::new();
         assert_eq!(dummy.device_type(), VirtioDeviceType::Net);
-        assert_eq!(dummy.queues().len(), QUEUE_SIZES.len());
+        assert_eq!(dummy.num_queues(), QUEUE_SIZES.len());
     }
 
     #[test]
@@ -714,7 +863,7 @@ pub(crate) mod tests {
         #[cfg(target_arch = "aarch64")]
         vm.setup_irqchip(1).unwrap();
 
-        let mut device_manager = MMIODeviceManager::new();
+        let mut device_manager = MMIOVirtioDevices::new();
         let mut cmdline = kernel_cmdline::Cmdline::new(4096).unwrap();
         let dummy = Arc::new(Mutex::new(DummyDevice::new()));
 
@@ -780,7 +929,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_no_irq_allocation() {
-        let mut device_manager = MMIODeviceManager::new();
+        let mut device_manager = MMIOVirtioDevices::new();
         let mut resource_allocator = ResourceAllocator::new();
 
         let device_info = device_manager
@@ -791,7 +940,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_irq_allocation() {
-        let mut device_manager = MMIODeviceManager::new();
+        let mut device_manager = MMIOVirtioDevices::new();
         let mut resource_allocator = ResourceAllocator::new();
 
         let device_info = device_manager
@@ -802,7 +951,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_allocation_failure() {
-        let mut device_manager = MMIODeviceManager::new();
+        let mut device_manager = MMIOVirtioDevices::new();
         let mut resource_allocator = ResourceAllocator::new();
         assert_eq!(
             format!(

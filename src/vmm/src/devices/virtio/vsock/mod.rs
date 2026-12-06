@@ -21,6 +21,7 @@ pub mod test_utils;
 mod unix;
 
 use std::os::unix::io::AsRawFd;
+use std::sync::Arc;
 
 use vm_memory::GuestMemoryError;
 use vmm_sys_util::epoll::EventSet;
@@ -32,6 +33,8 @@ pub use self::unix::{VsockUnixBackend, VsockUnixBackendError};
 use super::iov_deque::IovDequeError;
 use crate::devices::virtio::iovec::IoVecError;
 use crate::devices::virtio::persist::PersistError as VirtioStateError;
+use crate::devices::virtio::vsock::metrics::VsockDeviceMetrics;
+use crate::vstate::memory::GuestMemoryMmap;
 
 mod defs {
     use crate::devices::virtio::queue::FIRECRACKER_MAX_QUEUE_SIZE;
@@ -139,6 +142,7 @@ impl From<IoVecError> for VsockError {
             IoVecError::OverflowedDescriptor => VsockError::DescChainOverflow,
             IoVecError::IovDeque(err) => VsockError::IovDeque(err),
             IoVecError::IovDequeOverflow => VsockError::IovDequeOverflow,
+            IoVecError::ChainTooShort(_, _) => VsockError::DescChainTooShortForHeader(0),
         }
     }
 }
@@ -166,10 +170,18 @@ pub trait VsockEpollListener: AsRawFd {
 ///       - `send_pkt(&pkt)` will fetch data from `pkt`, and place it into the channel.
 pub trait VsockChannel {
     /// Read/receive an incoming packet from the channel.
-    fn recv_pkt(&mut self, pkt: &mut VsockPacketRx) -> Result<(), VsockError>;
+    fn recv_pkt(
+        &mut self,
+        mem: &GuestMemoryMmap,
+        pkt: &mut VsockPacketRx,
+    ) -> Result<(), VsockError>;
 
     /// Write/send a packet through the channel.
-    fn send_pkt(&mut self, pkt: &VsockPacketTx) -> Result<(), VsockError>;
+    ///
+    /// The packet is always consumed (its virtio TX buffers can be returned to the guest):
+    /// host-side back-pressure is absorbed by buffering, and unrecoverable errors terminate
+    /// the offending connection rather than halting queue processing.
+    fn send_pkt(&mut self, pkt: &VsockPacketTx);
 
     /// Checks whether there is pending incoming data inside the channel, meaning that a subsequent
     /// call to `recv_pkt()` won't fail.
@@ -179,4 +191,14 @@ pub trait VsockChannel {
 /// The vsock backend, which is basically an epoll-event-driven vsock channel.
 /// Currently, the only implementation we have is `crate::devices::virtio::unix::muxer::VsockMuxer`,
 /// which translates guest-side vsock connections to host-side Unix domain socket connections.
-pub trait VsockBackend: VsockChannel + VsockEpollListener + Send {}
+pub trait VsockBackend: VsockChannel + VsockEpollListener + Send {
+    /// Activate the backend, adding its listeners to the poll set.
+    fn activate(&mut self) -> Result<(), VsockError>;
+
+    /// Reset the backend, dropping all active connections and removing its listeners
+    /// from the poll set.
+    fn reset(&mut self);
+
+    /// Metrics instance shared by the device, the backend and its connections.
+    fn metrics(&self) -> Arc<VsockDeviceMetrics>;
+}

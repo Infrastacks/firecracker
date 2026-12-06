@@ -5,13 +5,12 @@
 import hashlib
 import os.path
 import re
-import time
-from pathlib import Path
+from contextlib import ExitStack, contextmanager
 from socket import AF_UNIX, SOCK_STREAM, socket
 from subprocess import Popen
 from threading import Thread
 
-from tenacity import Retrying, stop_after_attempt, wait_fixed
+from framework.utils_wait import start_guest_process, wait_for_unix_socket_on_host
 
 ECHO_SERVER_PORT = 5252
 SERVER_ACCEPT_BACKLOG = 128
@@ -38,7 +37,7 @@ class HostEchoWorker(Thread):
         self.blob_path = blob_path
         self.hash = None
         self.error = None
-        self.sock = _vsock_connect_to_guest(self.uds_path, ECHO_SERVER_PORT)
+        self.sock = vsock_connect_to_guest(self.uds_path, ECHO_SERVER_PORT)
 
     def run(self):
         """Thread code payload.
@@ -49,13 +48,20 @@ class HostEchoWorker(Thread):
         """
         try:
             self._run()
-        # pylint: disable=broad-except
-        except Exception as err:
+        except Exception as err:  # pylint: disable=broad-except
             self.error = err
 
     def close_uds(self):
         """Close vsock UDS connection."""
         self.sock.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.is_alive():
+            self.join()
+        self.close_uds()
 
     def _run(self):
         with open(self.blob_path, "rb") as blob_file:
@@ -134,11 +140,11 @@ def start_guest_echo_server(vm):
 
     Returns a UDS path to connect to the server.
     """
-    cmd = f"nohup socat VSOCK-LISTEN:{ECHO_SERVER_PORT},backlog=128,reuseaddr,fork EXEC:'/bin/cat' > /dev/null 2>&1 &"
-    vm.ssh.check_output(cmd)
-
-    # Give the server time to initialise
-    time.sleep(1)
+    start_guest_process(
+        vm,
+        f"socat -d -d VSOCK-LISTEN:{ECHO_SERVER_PORT},backlog=128,reuseaddr,fork EXEC:'/bin/cat'",
+        "listening on",
+    )
 
     return os.path.join(vm.jailer.chroot_path(), VSOCK_UDS_PATH)
 
@@ -152,40 +158,43 @@ def check_host_connections(uds_path, blob_path, blob_hash):
     checked against `blob_hash`.
     """
 
-    workers = []
-    for _ in range(TEST_CONNECTION_COUNT):
-        worker = HostEchoWorker(uds_path, blob_path)
-        workers.append(worker)
-        worker.start()
+    with ExitStack() as stack:
+        workers = [
+            stack.enter_context(HostEchoWorker(uds_path, blob_path))
+            for _ in range(TEST_CONNECTION_COUNT)
+        ]
+        for wrk in workers:
+            wrk.start()
 
-    for wrk in workers:
-        wrk.join()
+        for wrk in workers:
+            wrk.join()
 
-    for wrk in workers:
-        assert wrk.hash == blob_hash
+        for wrk in workers:
+            assert wrk.hash == blob_hash
 
 
-def check_guest_connections(vm, server_port_path, blob_path, blob_hash):
-    """Test guest-initiated connections.
+@contextmanager
+def host_echo_server(vm, server_port_path):
+    """Run a host-side echo server reachable by the guest over vsock.
 
-    This will start an echo server on the host (in its own thread), then
-    start `TEST_CONNECTION_COUNT` workers inside the guest VM, all
-    communicating with the echo server.
+    Starts `socat` listening on the Unix socket `server_port_path`, links it
+    into the VM's jail so Firecracker can reach it, and raises the ssh
+    service's `pids.max` so guest workers can fork freely. Yields the socket
+    path and tears the server down on exit.
     """
-
+    # The backlog must be >= the number of concurrent guest connections
+    # (`TEST_CONNECTION_COUNT`): Firecracker sends RST when the accept backlog
+    # is full, so a larger burst (e.g. all workers reconnecting after a
+    # snapshot restore) fails with `ECONNRESET` in the guest.
     echo_server = Popen(
-        ["socat", f"UNIX-LISTEN:{server_port_path},fork,backlog=5", "exec:'/bin/cat'"]
+        [
+            "socat",
+            f"UNIX-LISTEN:{server_port_path},fork,backlog={SERVER_ACCEPT_BACKLOG}",
+            "exec:'/bin/cat'",
+        ]
     )
-
     try:
-        # Give socat a bit of time to create the socket
-        for attempt in Retrying(
-            wait=wait_fixed(0.2),
-            stop=stop_after_attempt(3),
-            reraise=True,
-        ):
-            with attempt:
-                assert Path(server_port_path).exists()
+        wait_for_unix_socket_on_host("", server_port_path)
 
         # Link the listening Unix socket into the VM's jail, so that
         # Firecracker can connect to it.
@@ -199,6 +208,23 @@ def check_guest_connections(vm, server_port_path, blob_path, blob_hash):
             f"echo 1024 > /sys/fs/cgroup/system.slice/{vm.distro.ssh_service}/pids.max"
         )
 
+        yield server_port_path
+    finally:
+        echo_server.terminate()
+        rc = echo_server.wait()
+        # socat exits with 128 + 15 (SIGTERM)
+        assert rc == 143
+
+
+def check_guest_connections(vm, server_port_path, blob_path, blob_hash):
+    """Test guest-initiated connections.
+
+    This will start an echo server on the host (in its own thread), then
+    start `TEST_CONNECTION_COUNT` workers inside the guest VM, all
+    communicating with the echo server.
+    """
+
+    with host_echo_server(vm, server_port_path):
         # Build the guest worker sub-command.
         # `vsock_helper` will read the blob file from STDIN and send the echo
         # server response to STDOUT. This response is then hashed, and the
@@ -223,11 +249,6 @@ def check_guest_connections(vm, server_port_path, blob_path, blob_hash):
         cmd += "for w in $workers; do wait $w || (wait; exit 1); done"
 
         vm.ssh.check_output(cmd)
-    finally:
-        echo_server.terminate()
-        rc = echo_server.wait()
-        # socat exits with 128 + 15 (SIGTERM)
-        assert rc == 143
 
 
 def make_host_port_path(uds_path, port):
@@ -235,18 +256,42 @@ def make_host_port_path(uds_path, port):
     return "{}_{}".format(uds_path, port)
 
 
-def _vsock_connect_to_guest(uds_path, port):
-    """Return a Unix socket, connected to the guest vsock port `port`."""
+def vsock_connect_to_guest(uds_path, port):
+    """Return a Unix socket, connected to the guest vsock port `port`.
+
+    The returned socket is a regular `socket.socket`, so callers can
+    pass it to `contextlib.ExitStack.enter_context` (or wrap it in a
+    `with` block) to get deterministic cleanup. On any failure during
+    the CONNECT/ACK handshake the socket is closed before raising, so
+    the caller never receives a half-open descriptor.
+    """
     sock = socket(AF_UNIX, SOCK_STREAM)
-    sock.connect(uds_path)
+    try:
+        sock.connect(uds_path)
 
-    buf = bytearray("CONNECT {}\n".format(port).encode("utf-8"))
-    sock.send(buf)
+        buf = bytearray("CONNECT {}\n".format(port).encode("utf-8"))
+        sock.send(buf)
 
-    ack_buf = sock.recv(32)
-    assert re.match("^OK [0-9]+\n$", ack_buf.decode("utf-8")) is not None
+        ack_buf = sock.recv(32)
+        assert re.match("^OK [0-9]+\n$", ack_buf.decode("utf-8")) is not None
+    except BaseException:
+        sock.close()
+        raise
 
     return sock
+
+
+def check_vsock_echo(uds_path, payload):
+    """Verify the guest echo server returns the complete payload unchanged."""
+    with vsock_connect_to_guest(uds_path, ECHO_SERVER_PORT) as sock:
+        sock.settimeout(10)
+        sock.sendall(payload)
+        received = bytearray()
+        while len(received) < len(payload):
+            chunk = sock.recv(len(payload) - len(received))
+            assert chunk, "vsock connection closed before echo completed"
+            received.extend(chunk)
+        assert received == payload
 
 
 def _copy_vsock_data_to_guest(ssh_connection, blob_path, vm_blob_path, vsock_helper):

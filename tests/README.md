@@ -17,10 +17,29 @@ excluding tests marked with `pytest.mark.nonci`):
 tools/devtool -y test
 ```
 
+Note: some performance tests require host performance tuning (e.g. dedicating
+some memory for `hugetlbfs`). For those tests, the `--performance` flag is also
+required:
+
+```sh
+tools/devtool -y test --performance
+```
+
+A few functional tests need a `hugetlbfs` pool too, without the rest of the
+tuning. For those, `--huge-pages` is enough; `--performance` implies it. Without
+a pool, their `2M` variants fail when Firecracker allocates guest memory, for
+example
+
+```sh
+tools/devtool -y test --huge-pages -- integration_tests/functional/test_memory_backend.py
+```
+
 To run only tests from specific directories and/or files:
 
 ```sh
 tools/devtool -y test -- integration_tests/performance/test_boottime.py
+# Or
+tools/devtool -y test --performance -- integration_tests/performance/test_huge_pages.py
 ```
 
 To run a single specific test from a file:
@@ -72,6 +91,38 @@ dev container automatically, so setting them on the host before invoking
   at the uVM chroot root. The cheap artifacts (`host-dmesg.log` and the guest
   serial console) are always collected. Default off. The nightly performance
   pipeline sets this.
+- `FC_TEST_DEVELOPMENT_ENVIRONMENT=1` — skip tests that depend on specific host
+  configurations that don't add any value when running on a development
+  environment.
+
+### VFIO passthrough tests
+
+Tests marked with `pytest.mark.vfio` pass a host NVMe device through to the
+guest. They are skipped unless the device is given with `--vfio-nvme`, either as
+a block device or as a PCI SBDF:
+
+```sh
+tools/devtool -y test --vfio-nvme /dev/nvme1n1 -- -m vfio integration_tests/functional/
+# Or
+tools/devtool -y test --vfio-nvme 0000:01:00.0 -- -m vfio integration_tests/functional/
+```
+
+**WARNING: the tests overwrite data on the device.** Only use a spare NVMe
+device which the host does not need. The tests fail if any of its namespaces is
+in use, e.g. mounted.
+
+`tools/devtool` loads the `vfio` and `vfio-pci` kernel modules. The tests bind
+the device to `vfio-pci` for the test session and hand it back to the host
+driver afterwards. In CI the device is left without a driver instead, and the
+only NVMe device not claimed by the host driver is used if the block device can
+not be found. If a run is interrupted, the device can stay on `vfio-pci`. To
+give it back to the host driver:
+
+```sh
+echo | sudo tee /sys/bus/pci/devices/<SBDF>/driver_override
+echo <SBDF> | sudo tee /sys/bus/pci/drivers/vfio-pci/unbind
+echo <SBDF> | sudo tee /sys/bus/pci/drivers_probe
+```
 
 ### Output
 
@@ -174,12 +225,14 @@ has an open RustSec advisory).
 
 Firecracker has some functional A/B-tests (for example, in
 `test_vulnerabilities.py`), which generally compare the state of the pull
-request target branch (e.g. `main`), with the PR head. However, when running
-these locally, pytest does not know anything about potential PRs that the commit
-the tests are being run on are contained in, and as such cannot do this
-A/B-Test. To run functional A/B-Tests locally, you need to create a "fake" PR
-environment by setting the `BUILDKITE_PULL_REQUEST` and
-`BUILDKITE_PULL_REQUEST_BASE_BRANCH` environment variables:
+request target branch (e.g. `main`), with the PR head. In merge queue builds,
+they compare against the queue's base commit
+(`BUILDKITE_MERGE_QUEUE_BASE_COMMIT`) instead. However, when running these
+locally, pytest does not know anything about potential PRs that the commit the
+tests are being run on are contained in, and as such cannot do this A/B-Test. To
+run functional A/B-Tests locally, you need to create a "fake" PR environment by
+setting the `BUILDKITE_PULL_REQUEST` and `BUILDKITE_PULL_REQUEST_BASE_BRANCH`
+environment variables:
 
 ```
 BUILDKITE_PULL_REQUEST=true BUILDKITE_PULL_REQUEST_BASE_BRANCH=main ./tools/devtool test -- integration_tests/security/test_vulnerabilities.py
@@ -229,7 +282,7 @@ compare boottime of microVMs between Firecracker binaries compiled from the
 ```sh
 tools/devtool -y build --rev main --release
 tools/devtool -y build --rev HEAD --release
-tools/devtool -y test --no-build --ab -- run build/main build/HEAD --pytest-opts integration_tests/performance/test_boottime.py::test_boottime
+tools/devtool -y test --no-build --ab -- run --binaries-a build/main --binaries-b build/HEAD --pytest-opts integration_tests/performance/test_boottime.py::test_boottime
 ```
 
 To download custom artifacts use
@@ -359,22 +412,114 @@ the [`pytest` documentation](https://docs.pytest.org/en/6.2.x/fixture.html) for
 details.
 
 Most integration tests use fixtures that abstract away the creation and teardown
-of Firecracker processes. The following fixtures spawn Firecracker processes
-that are pre-initialized with specific guest kernels and rootfs:
+of Firecracker processes. There are two layers:
 
-- `uvm_plain_any` is parametrized by the guest kernels
-  [supported](../docs/kernel-policy.md) by Firecracker and a read-only Ubuntu
-  24.04 squashfs as rootfs,
-- `uvm_plain` yields a Firecracker process pre-initialized with a 5.10 kernel
-  and the same Ubuntu 24.04 squashfs.
-- `uvm_any` yields started microvms, parametrized by all supported kernels, all
-  CPU templates (static, custom and none), and either booted or restored from a
-  snapshot.
-- `uvm_any_booted` works the same as `uvm_any`, but only for booted VMs.
+- **Consumer fixtures** spawn microVMs at progressively later lifecycle stages.
+  Pick one based on how much setup you want done for you:
 
-Generally, tests should use `uvm_plain_any` if you are testing some interaction
-between the guest and Firecracker, and `uvm_plain` should be used if Firecracker
-functionality unrelated to the guest is being tested.
+  - `uvm` — a built (chroot only) microVM. Caller drives
+    `spawn`/`basic_config`/`start`.
+  - `uvm_configured` — `uvm` plus `spawn` and `basic_config` (and `cpu_template`
+    if applicable). Caller adds devices and calls `start`.
+  - `uvm_booted` — `uvm_configured` plus `add_net_iface` and `start`. Ready to
+    ssh.
+  - `uvm_restored` — `uvm_booted`, snapshotted and restored from the snapshot.
+  - `uvm_any` — booted *or* restored, automatically parametrized over both via
+    `uvm_lifecycle`. Use when a test should exercise both lifecycles.
+
+- **Dimension fixtures** control the parameters of the microVM. They are
+  composed by the consumer fixtures above; tests can also request them directly.
+  The defaults are:
+
+  - `guest_kernel` — auto-parametrized over all
+    [supported](../docs/kernel-policy.md) guest kernels.
+  - `rootfs_mode` — `"ro"` (squashfs, default) or `"rw"` (ext4).
+  - `rootfs` — the rootfs disk path, composed from `guest_kernel` +
+    `rootfs_mode` (Ubuntu 24.04 for 5.10, Amazon Linux 2023 otherwise).
+  - `pci_enabled` — auto-parametrized over `True`/`False`.
+  - `vm_backend` — auto-parametrized over `"kvm"`, `"enclave-direct"`, and
+    `"enclave-confidential"` unless the test restricts the backend explicitly.
+  - `cpu_template` — `None` by default.
+  - `huge_pages` — `HugePagesConfig.NONE` by default. See note below.
+  - `vcpu_count`, `mem_size_mib` — `2` and `256` by default.
+
+`guest_kernel` describes the logical kernel; `uvm.kernel_file` is the read-only
+image selected by the backend. Tests that exercise another image format can set
+`uvm.boot_image` before calling `basic_config()`. For x86 bzImage direct boot,
+assert that `uvm.guest_kernel.bzimage` exists and select it as the override.
+This also covers no-ACPI kernels and keeps debug images paired with debug
+kernels; bzImage direct boot does not imply EFI boot. Changing the override
+after `basic_config()` does not update Firecracker's boot-source configuration.
+
+Snapshot metadata preserves the logical `vmlinux` identity, not the boot-image
+override: restoring a snapshot resumes guest state without loading a kernel.
+
+To restrict a dimension to a specific value or subset, use the helpers from
+`framework.artifacts`, `framework.vm_backend`, and
+`framework.utils_cpu_templates`:
+
+```python
+from framework.artifacts import pin_guest_kernel, GUEST_KERNEL_DEFAULT, ACPI_GUEST_KERNELS
+from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
+
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)  # single kernel, e.g. for non-guest-dependent tests
+def test_foo(uvm): ...
+
+@pin_guest_kernel(ACPI_GUEST_KERNELS)    # subset
+def test_bar(uvm): ...
+
+@pin_vm_backend(VM_BACKEND_KVM)         # restrict a KVM-only test/file
+def test_baz(uvm_booted): ...
+```
+
+The same pattern works at module level via `pytestmark = pin_guest_kernel(...)`,
+but use it sparingly: prefer per-test decorators by default and reserve
+`pytestmark` for files where the *subject of the file* makes the restriction
+necessary, so that any future test added to the file would be subject to the
+same restriction by construction. Examples where `pytestmark` is appropriate:
+
+- A file dedicated to a single feature whose support implies the pin (e.g.
+  `test_vmclock.py` requires ACPI; `performance/test_hotplug_memory.py` requires
+  kernel ≥ 6.1 because virtio-mem support is matured there).
+- A file dedicated to enumerating a dimension (e.g. `test_cpu_all.py` — the
+  file's purpose is to run every CPU template).
+- A performance test file: measurements need a fixed substrate so that results
+  are comparable over time.
+
+For "convenience" pins (e.g. "this test doesn't depend on the guest kernel,
+let's pin to default to keep CI fast"), prefer the per-test decorator. A
+module-level `pytestmark` on a kernel-independent file silently inherits onto
+the next test someone adds, even if that next test legitimately wants
+multi-kernel coverage.
+
+Note: pytest's `parametrize` markers do not merge — combining a module-level
+`pytestmark` with a per-test `parametrize` on the same dimension raises a
+"duplicate parametrization" error. Pick one.
+
+For tests of Firecracker functionality that don't depend on the guest kernel,
+prefer `@pin_guest_kernel(GUEST_KERNEL_DEFAULT)` to keep CI fast. Tests that
+exercise guest-Firecracker interactions should leave `guest_kernel` at the
+default so they run against every supported kernel.
+
+#### Huge pages
+
+`huge_pages` defaults to `HugePagesConfig.NONE` (anonymous memory). The
+distinction between `NONE` and `HUGETLBFS_2MB` only matters for performance
+characteristics — fault granularity, UFFD population time, EPT-violation counts
+— not functional correctness. Performance tests exercising the memory subsystem
+(memory hotplug, balloon page reporting/hinting, snapshot/UFFD restore, EPT)
+should parametrize over both variants explicitly:
+
+```python
+@pytest.mark.parametrize("huge_pages", HugePagesConfig)
+def test_my_perf_thing(uvm_booted, huge_pages):
+    ...
+```
+
+Functional tests can leave `huge_pages` at the default and don't need to declare
+it. The exception is a feature whose behaviour depends on what backs guest
+memory, such as sharing it with a memory backend (shmem or hugetlbfs): those
+tests parametrize over the variants they support.
 
 ### Markers
 

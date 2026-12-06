@@ -19,7 +19,9 @@ guest driver which will update the size of the raw block device. With that being
 said, a sequence which performs resizing/altering of the block underlying host
 file followed by a PATCH /drives API call is not an atomic operation as the
 guest can also modify the block file via emulation during the sequence, if the
-raw block device is mounted or accessible.
+raw block device is mounted or accessible. Multiqueue follows the same update
+path, but Firecracker updates each queue separately, so in-flight I/O can
+observe a partially updated device.
 
 ### Supported use case
 
@@ -31,6 +33,10 @@ The following guarantees need to be provided:
 - guest did not mount the device
 - guest does not read or write from the raw block device `/dev/vdX` during the
   update sequence
+- when discard is enabled, the new discard alignment divides the advertised
+  alignment. Firecracker does not check this requirement. See
+  [block-discard.md](block-discard.md#discard-alignment-and-drive-updates) for
+  details.
 
 Example sequence that configures a microVM with a placeholder drive and then
 updates it with the real one:

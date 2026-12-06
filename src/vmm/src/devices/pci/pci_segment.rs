@@ -13,34 +13,34 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(target_arch = "x86_64")]
 use acpi_tables::{Aml, aml};
-#[cfg(target_arch = "x86_64")]
-use uuid::Uuid;
-use vm_allocator::AddressAllocator;
+use vm_allocator::AllocPolicy;
 
-use crate::arch::{PCI_MMCONFIG_START, PCI_MMIO_CONFIG_SIZE_PER_SEGMENT};
+use crate::arch::PCI_MMCONFIG_START;
+use crate::device_manager::pci_mngr::PciManagerError;
+use crate::devices::pci::root_port::{
+    HotplugCompletion, PciRootPort, PciRootPortState, ROOT_PORT_MSIX_BAR, ROOT_PORT_MSIX_BAR_SIZE,
+};
 use crate::logger::info;
 use crate::pci::PciSBDF;
 #[cfg(target_arch = "x86_64")]
-use crate::pci::bus::{PCI_CONFIG_IO_PORT, PCI_CONFIG_IO_PORT_SIZE};
-use crate::pci::bus::{PciBus, PciConfigIo, PciConfigMmio, PciRoot, PciRootError};
-use crate::vstate::bus::{BusDeviceSync, BusError};
-use crate::vstate::resources::ResourceAllocator;
+use crate::pci::bus::{PCI_CONFIG_IO_PORT, PCI_CONFIG_IO_PORT_SIZE, PciConfigIo};
+use crate::pci::bus::{
+    PCI_MMIO_CONFIG_SIZE_PER_SEGMENT, PciBusError, PciBuses, PciConfigMmio, PciHostBridge,
+};
 use crate::vstate::vm::KvmVm;
 
 pub struct PciSegment {
     pub(crate) id: u16,
-    pub(crate) pci_bus: Arc<Mutex<PciBus>>,
-    pub(crate) pci_config_mmio: Arc<Mutex<PciConfigMmio>>,
+    pub(crate) pci_buses: Arc<PciBuses>,
+    // The MMIO bus only holds a weak reference to the device, so we need to keep
+    // the strong reference here alive for as long as the segment exists.
+    pub(crate) _pci_config_mmio: Arc<Mutex<PciConfigMmio>>,
     pub(crate) mmio_config_address: u64,
     pub(crate) proximity_domain: u32,
 
     #[cfg(target_arch = "x86_64")]
     pub(crate) pci_config_io: Option<Arc<Mutex<PciConfigIo>>>,
 
-    // Bitmap of PCI devices to hotplug.
-    pub(crate) pci_devices_up: u32,
-    // Bitmap of PCI devices to hotunplug.
-    pub(crate) pci_devices_down: u32,
     // List of allocated IRQs for each PCI slot.
     pub(crate) pci_irq_slots: [u8; 32],
 
@@ -50,6 +50,12 @@ pub struct PciSegment {
 
     pub(crate) start_of_mem64_area: u64,
     pub(crate) end_of_mem64_area: u64,
+
+    // Hot-plug capable root ports on the primary bus.
+    // Root port `i` starts secondary bus `i + 1`.
+    pub(crate) root_ports: Vec<Arc<Mutex<PciRootPort>>>,
+    /// Channel by which the root ports report acknowledged device removals
+    pub(crate) hotplug_completion: Arc<HotplugCompletion>,
 }
 
 impl std::fmt::Debug for PciSegment {
@@ -58,27 +64,36 @@ impl std::fmt::Debug for PciSegment {
             .field("id", &self.id)
             .field("mmio_config_address", &self.mmio_config_address)
             .field("proximity_domain", &self.proximity_domain)
-            .field("pci_devices_up", &self.pci_devices_up)
-            .field("pci_devices_down", &self.pci_devices_down)
             .field("pci_irq_slots", &self.pci_irq_slots)
             .field("start_of_mem32_area", &self.start_of_mem32_area)
             .field("end_of_mem32_area", &self.end_of_mem32_area)
             .field("start_of_mem64_area", &self.start_of_mem64_area)
             .field("end_of_mem64_area", &self.end_of_mem64_area)
+            .field("root_ports", &self.root_ports.len())
             .finish()
     }
 }
 
 impl PciSegment {
-    fn build(id: u16, vm: &Arc<KvmVm>, pci_irq_slots: &[u8; 32]) -> Result<PciSegment, BusError> {
-        let pci_root = PciRoot::new(None);
-        let pci_bus = Arc::new(Mutex::new(PciBus::new(pci_root)));
+    fn build(
+        id: u16,
+        vm: &Arc<KvmVm>,
+        pci_irq_slots: &[u8; 32],
+        num_root_ports: u8,
+    ) -> Result<PciSegment, PciManagerError> {
+        let pci_buses = Arc::new(PciBuses::new(num_root_ports));
+        pci_buses
+            .root_bus()
+            .lock()
+            .expect("Poisoned lock")
+            .add_device(0, Arc::new(Mutex::new(PciHostBridge::new(None))))
+            .expect("Slot 0 of the root bus is free");
 
-        let pci_config_mmio = Arc::new(Mutex::new(PciConfigMmio::new(Arc::clone(&pci_bus))));
+        let pci_config_mmio = Arc::new(Mutex::new(PciConfigMmio::new(pci_buses.clone())));
         let mmio_config_address = PCI_MMCONFIG_START + PCI_MMIO_CONFIG_SIZE_PER_SEGMENT * id as u64;
 
         vm.common.mmio_bus.insert(
-            Arc::clone(&pci_config_mmio) as Arc<dyn BusDeviceSync>,
+            pci_config_mmio.clone(),
             mmio_config_address,
             PCI_MMIO_CONFIG_SIZE_PER_SEGMENT,
         )?;
@@ -93,12 +108,10 @@ impl PciSegment {
 
         let segment = PciSegment {
             id,
-            pci_bus,
-            pci_config_mmio,
+            pci_buses,
+            _pci_config_mmio: pci_config_mmio,
             mmio_config_address,
             proximity_domain: 0,
-            pci_devices_up: 0,
-            pci_devices_down: 0,
             #[cfg(target_arch = "x86_64")]
             pci_config_io: None,
             start_of_mem32_area,
@@ -106,6 +119,10 @@ impl PciSegment {
             start_of_mem64_area,
             end_of_mem64_area,
             pci_irq_slots: *pci_irq_slots,
+            root_ports: Vec::new(),
+            hotplug_completion: Arc::new(
+                HotplugCompletion::new().map_err(PciManagerError::HotplugCompletion)?,
+            ),
         };
 
         Ok(segment)
@@ -116,9 +133,10 @@ impl PciSegment {
         id: u16,
         vm: &Arc<KvmVm>,
         pci_irq_slots: &[u8; 32],
-    ) -> Result<PciSegment, BusError> {
-        let mut segment = Self::build(id, vm, pci_irq_slots)?;
-        let pci_config_io = Arc::new(Mutex::new(PciConfigIo::new(Arc::clone(&segment.pci_bus))));
+        num_root_ports: u8,
+    ) -> Result<PciSegment, PciManagerError> {
+        let mut segment = Self::build(id, vm, pci_irq_slots, num_root_ports)?;
+        let pci_config_io = Arc::new(Mutex::new(PciConfigIo::new(segment.pci_buses.clone())));
 
         vm.pio_bus.insert(
             pci_config_io.clone(),
@@ -148,8 +166,9 @@ impl PciSegment {
         id: u16,
         vm: &Arc<KvmVm>,
         pci_irq_slots: &[u8; 32],
-    ) -> Result<PciSegment, BusError> {
-        let segment = Self::build(id, vm, pci_irq_slots)?;
+        num_root_ports: u8,
+    ) -> Result<PciSegment, PciManagerError> {
+        let segment = Self::build(id, vm, pci_irq_slots, num_root_ports)?;
         info!(
             "pci: adding PCI segment: id={:#x}, PCI MMIO config address: {:#x}, mem32 area: \
              [{:#x}-{:#x}], mem64 area: [{:#x}-{:#x}]",
@@ -164,169 +183,160 @@ impl PciSegment {
         Ok(segment)
     }
 
-    pub(crate) fn next_device_sbdf(&self) -> Result<PciSBDF, PciRootError> {
+    /// Number of the highest bus that exists in this segment.
+    pub(crate) fn last_bus_number(&self) -> u8 {
+        self.pci_buses.num_buses() - 1
+    }
+
+    /// Attach hot-plug capable root ports to the primary bus.
+    pub(crate) fn attach_root_ports(&mut self, vm: &Arc<KvmVm>) -> Result<(), PciManagerError> {
+        for secondary_bus in 1..self.pci_buses.num_buses() {
+            let sbdf = self.next_device_sbdf()?;
+
+            let msix_vectors = Arc::new(KvmVm::create_msix_group(vm.clone(), 1)?);
+
+            let msix_bar_addr = vm
+                .resource_allocator()
+                .mmio32_memory
+                .allocate(
+                    ROOT_PORT_MSIX_BAR_SIZE,
+                    ROOT_PORT_MSIX_BAR_SIZE,
+                    AllocPolicy::FirstMatch,
+                )?
+                .start();
+
+            let root_port = Arc::new(Mutex::new(PciRootPort::new(
+                sbdf,
+                secondary_bus,
+                msix_vectors,
+                msix_bar_addr,
+                self.hotplug_completion.clone(),
+            )));
+
+            self.attach_root_port(vm, sbdf, root_port, msix_bar_addr)?;
+        }
+
+        Ok(())
+    }
+
+    /// Re-create the root ports of a snapshot.
+    pub(crate) fn restore_root_ports(
+        &mut self,
+        vm: &Arc<KvmVm>,
+        states: &[PciRootPortState],
+    ) -> Result<(), PciManagerError> {
+        for (idx, state) in states.iter().enumerate() {
+            if state.sbdf.bus() != 0 || usize::from(state.secondary_bus) != idx + 1 {
+                return Err(PciManagerError::InconsistentRootPort(
+                    idx,
+                    state.sbdf,
+                    state.secondary_bus,
+                ));
+            }
+
+            let root_port = Arc::new(Mutex::new(PciRootPort::from_state(
+                state,
+                vm.clone(),
+                self.hotplug_completion.clone(),
+            )?));
+
+            let msix_bar_addr = state.bars.get_bar_addr(ROOT_PORT_MSIX_BAR);
+            self.attach_root_port(vm, state.sbdf, root_port, msix_bar_addr)?;
+        }
+
+        Ok(())
+    }
+
+    /// Put a root port on the root bus and map its MSI-X BAR.
+    fn attach_root_port(
+        &mut self,
+        vm: &Arc<KvmVm>,
+        sbdf: PciSBDF,
+        root_port: Arc<Mutex<PciRootPort>>,
+        msix_bar_addr: u64,
+    ) -> Result<(), PciManagerError> {
+        let secondary_bus = root_port.lock().expect("Poisoned lock").secondary_bus();
+
+        self.pci_buses
+            .root_bus()
+            .lock()
+            .expect("Poisoned lock")
+            .add_device(sbdf.device(), root_port.clone())?;
+
+        vm.common
+            .mmio_bus
+            .insert(root_port.clone(), msix_bar_addr, ROOT_PORT_MSIX_BAR_SIZE)?;
+
+        info!(
+            "pci: added PCIe root port: {sbdf}, secondary bus {secondary_bus}, MSI-X BAR \
+             {msix_bar_addr:#x}"
+        );
+
+        self.root_ports.push(root_port);
+        Ok(())
+    }
+
+    /// Enable the root ports' MSI-X vectors after a restore. Must run after the
+    /// GSI routes have been set up.
+    pub(crate) fn enable_rp_unmasked_vectors(&self) -> Result<(), PciManagerError> {
+        for port in &self.root_ports {
+            port.lock()
+                .expect("Poisoned lock")
+                .enable_unmasked_vectors()?;
+        }
+        Ok(())
+    }
+
+    /// Find a root port whose slot is empty.
+    pub(crate) fn next_free_root_port(&self) -> Result<&Mutex<PciRootPort>, PciManagerError> {
+        for port in &self.root_ports {
+            let secondary_bus = port.lock().expect("Poisoned lock").secondary_bus();
+            let bus = self
+                .pci_buses
+                .get(secondary_bus)
+                .expect("A root port references a bus that doesn't exist");
+            if bus.lock().expect("Poisoned lock").get_device(0).is_none() {
+                return Ok(port);
+            }
+        }
+
+        Err(PciManagerError::NoFreeRootPort)
+    }
+
+    /// Return the root port that starts the given bus, if any.
+    pub(crate) fn root_port_for_bus(&self, bus: u8) -> Option<&Mutex<PciRootPort>> {
+        let index = usize::from(bus.checked_sub(1)?);
+        self.root_ports.get(index).map(|port| port.as_ref())
+    }
+
+    pub(crate) fn next_device_sbdf(&self) -> Result<PciSBDF, PciBusError> {
         Ok(PciSBDF::new(
             self.id,
             0,
-            self.pci_bus.lock().unwrap().next_device_id()?,
+            self.pci_buses.root_bus().lock().unwrap().next_device_id()?,
             0,
         ))
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-struct PciDevSlot {
-    device_id: u8,
-}
+struct PciOscMethod {}
 
 #[cfg(target_arch = "x86_64")]
-impl Aml for PciDevSlot {
+impl Aml for PciOscMethod {
     fn append_aml_bytes(&self, v: &mut Vec<u8>) -> Result<(), aml::AmlError> {
-        let sun = self.device_id;
-        let adr: u32 = (self.device_id as u32) << 16;
-        aml::Device::new(
-            format!("S{:03}", self.device_id).as_str().try_into()?,
-            vec![
-                &aml::Name::new("_SUN".try_into()?, &sun)?,
-                &aml::Name::new("_ADR".try_into()?, &adr)?,
-                &aml::Method::new(
-                    "_EJ0".try_into()?,
-                    1,
-                    true,
-                    vec![&aml::MethodCall::new(
-                        "\\_SB_.PHPR.PCEJ".try_into()?,
-                        vec![&aml::Path::new("_SUN")?, &aml::Path::new("_SEG")?],
-                    )],
-                ),
-            ],
-        )
-        .append_aml_bytes(v)
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-struct PciDevSlotNotify {
-    device_id: u8,
-}
-
-#[cfg(target_arch = "x86_64")]
-impl Aml for PciDevSlotNotify {
-    fn append_aml_bytes(&self, v: &mut Vec<u8>) -> Result<(), aml::AmlError> {
-        let device_id_mask: u32 = 1 << self.device_id;
-        let object = aml::Path::new(&format!("S{:03}", self.device_id))?;
-        aml::And::new(&aml::Local(0), &aml::Arg(0), &device_id_mask).append_aml_bytes(v)?;
-        aml::If::new(
-            &aml::Equal::new(&aml::Local(0), &device_id_mask),
-            vec![&aml::Notify::new(&object, &aml::Arg(1))],
-        )
-        .append_aml_bytes(v)
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-struct PciDevSlotMethods {}
-
-#[cfg(target_arch = "x86_64")]
-impl Aml for PciDevSlotMethods {
-    fn append_aml_bytes(&self, v: &mut Vec<u8>) -> Result<(), aml::AmlError> {
-        let mut device_notifies = Vec::new();
-        for device_id in 0..32 {
-            device_notifies.push(PciDevSlotNotify { device_id });
-        }
-
-        let mut device_notifies_refs: Vec<&dyn Aml> = Vec::new();
-        for device_notify in device_notifies.iter() {
-            device_notifies_refs.push(device_notify);
-        }
-
-        aml::Method::new("DVNT".try_into()?, 2, true, device_notifies_refs).append_aml_bytes(v)?;
-        aml::Method::new(
-            "PCNT".try_into()?,
-            0,
-            true,
-            vec![
-                &aml::Acquire::new("\\_SB_.PHPR.BLCK".try_into()?, 0xffff),
-                &aml::Store::new(
-                    &aml::Path::new("\\_SB_.PHPR.PSEG")?,
-                    &aml::Path::new("_SEG")?,
-                ),
-                &aml::MethodCall::new(
-                    "DVNT".try_into()?,
-                    vec![&aml::Path::new("\\_SB_.PHPR.PCIU")?, &aml::ONE],
-                ),
-                &aml::MethodCall::new(
-                    "DVNT".try_into()?,
-                    vec![&aml::Path::new("\\_SB_.PHPR.PCID")?, &3usize],
-                ),
-                &aml::Release::new("\\_SB_.PHPR.BLCK".try_into()?),
-            ],
-        )
-        .append_aml_bytes(v)
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-struct PciDsmMethod {}
-
-#[cfg(target_arch = "x86_64")]
-impl Aml for PciDsmMethod {
-    fn append_aml_bytes(&self, v: &mut Vec<u8>) -> Result<(), aml::AmlError> {
-        // Refer to ACPI spec v6.3 Ch 9.1.1 and PCI Firmware spec v3.3 Ch 4.6.1
-        // _DSM (Device Specific Method), the following is the implementation in ASL.
-
-        // Method (_DSM, 4, NotSerialized)  // _DSM: Device-Specific Method
-        // {
-        //      If ((Arg0 == ToUUID ("e5c937d0-3553-4d7a-9117-ea4d19c3434d") /* Device Labeling
-        // Interface */))      {
-        //          If ((Arg2 == Zero))
-        //          {
-        //              Return (Buffer (One) { 0x21 })
-        //          }
-        //          If ((Arg2 == 0x05))
-        //          {
-        //              Return (Zero)
-        //          }
-        //      }
+        // _OSC (Operating System Capabilities), such as PCIeHotplug.
         //
-        //      Return (Buffer (One) { 0x00 })
-        // }
-        //
-        // As per ACPI v6.3 Ch 19.6.142, the UUID is required to be in mixed endian:
-        // Among the fields of a UUID:
-        //   {d1 (8 digits)} - {d2 (4 digits)} - {d3 (4 digits)} - {d4 (16 digits)}
-        // d1 ~ d3 need to be little endian, d4 be big endian.
-        // See https://en.wikipedia.org/wiki/Universally_unique_identifier#Encoding .
-        let uuid = Uuid::parse_str("E5C937D0-3553-4D7A-9117-EA4D19C3434D").unwrap();
-        let (uuid_d1, uuid_d2, uuid_d3, uuid_d4) = uuid.as_fields();
-        let mut uuid_buf = vec![];
-        uuid_buf.extend(uuid_d1.to_le_bytes());
-        uuid_buf.extend(uuid_d2.to_le_bytes());
-        uuid_buf.extend(uuid_d3.to_le_bytes());
-        uuid_buf.extend(uuid_d4);
+        // Grant whatever the OS asks for by returning the capabilities buffer
+        // (Arg3) unchanged, so the control field it gets back is the one it
+        // requested. Granting control of features Firecracker does not
+        // implement is harmless: the OS only drives a feature if it also finds
+        // the corresponding PCI capability.
         aml::Method::new(
-            "_DSM".try_into()?,
+            "_OSC".try_into()?,
             4,
             false,
-            vec![
-                &aml::If::new(
-                    &aml::Equal::new(&aml::Arg(0), &aml::Buffer::new(uuid_buf)),
-                    vec![
-                        &aml::If::new(
-                            &aml::Equal::new(&aml::Arg(2), &aml::ZERO),
-                            vec![&aml::Return::new(&aml::Buffer::new(vec![0x21]))],
-                        ),
-                        // Define DSM_PCI_PRESERVE_BOOT_CONFIG(0x05) function. The return
-                        // value of 0 indicates that the guest should preserve PCI resource
-                        // assignment done by us.
-                        // https://elixir.bootlin.com/linux/v6.19.8/source/drivers/pci/pci-acpi.c#L123
-                        &aml::If::new(
-                            &aml::Equal::new(&aml::Arg(2), &0x05u8),
-                            vec![&aml::Return::new(&aml::ZERO)],
-                        ),
-                    ],
-                ),
-                &aml::Return::new(&aml::Buffer::new(vec![0])),
-            ],
+            vec![&aml::Return::new(&aml::Arg(3))],
         )
         .append_aml_bytes(v)
     }
@@ -356,15 +366,17 @@ impl Aml for PciSegment {
         let pxm = aml::Method::new("_PXM".try_into()?, 0, false, vec![&pxm_return]);
         pci_dsdt_inner_data.push(&pxm);
 
-        let pci_dsm = PciDsmMethod {};
-        pci_dsdt_inner_data.push(&pci_dsm);
+        let pci_osc = PciOscMethod {};
+        pci_dsdt_inner_data.push(&pci_osc);
+
+        let last_bus = u16::from(self.last_bus_number());
 
         #[allow(clippy::if_same_then_else)]
         let crs = if self.id == 0 {
             aml::Name::new(
                 "_CRS".try_into()?,
                 &aml::ResourceTemplate::new(vec![
-                    &aml::AddressSpace::new_bus_number(0x0u16, 0x0u16)?,
+                    &aml::AddressSpace::new_bus_number(0x0u16, last_bus)?,
                     &aml::Io::new(0xcf8, 0xcf8, 1, 0x8),
                     &aml::Memory32Fixed::new(
                         true,
@@ -378,7 +390,7 @@ impl Aml for PciSegment {
                         self.end_of_mem32_area,
                     )?,
                     &aml::AddressSpace::new_memory(
-                        aml::AddressSpaceCacheable::NotCacheable,
+                        aml::AddressSpaceCacheable::PreFetchable,
                         true,
                         self.start_of_mem64_area,
                         self.end_of_mem64_area,
@@ -391,7 +403,7 @@ impl Aml for PciSegment {
             aml::Name::new(
                 "_CRS".try_into()?,
                 &aml::ResourceTemplate::new(vec![
-                    &aml::AddressSpace::new_bus_number(0x0u16, 0x0u16)?,
+                    &aml::AddressSpace::new_bus_number(0x0u16, last_bus)?,
                     &aml::Memory32Fixed::new(
                         true,
                         self.mmio_config_address.try_into().unwrap(),
@@ -404,7 +416,7 @@ impl Aml for PciSegment {
                         self.end_of_mem32_area,
                     )?,
                     &aml::AddressSpace::new_memory(
-                        aml::AddressSpaceCacheable::NotCacheable,
+                        aml::AddressSpaceCacheable::PreFetchable,
                         true,
                         self.start_of_mem64_area,
                         self.end_of_mem64_area,
@@ -413,18 +425,6 @@ impl Aml for PciSegment {
             )?
         };
         pci_dsdt_inner_data.push(&crs);
-
-        let mut pci_devices = Vec::new();
-        for device_id in 0..32 {
-            let pci_device = PciDevSlot { device_id };
-            pci_devices.push(pci_device);
-        }
-        for pci_device in pci_devices.iter() {
-            pci_dsdt_inner_data.push(pci_device);
-        }
-
-        let pci_device_methods = PciDevSlotMethods {};
-        pci_dsdt_inner_data.push(&pci_device_methods);
 
         // Build PCI routing table, listing IRQs assigned to PCI devices.
         let prt_package_list: Vec<(u32, u32)> = self
@@ -463,14 +463,45 @@ mod tests {
     use super::*;
     use crate::arch;
     use crate::builder::tests::default_vmm;
+    use crate::pci::configuration::PciConfiguration;
+    use crate::pci::{PciClassCode, PciDevice, PciMassStorageSubclass};
+    #[cfg(target_arch = "x86_64")]
     use crate::utils::u64_to_usize;
+
+    struct PciDevMock(PciConfiguration);
+    impl PciDevice for PciDevMock {
+        fn write_config_register(
+            &mut self,
+            reg_idx: u16,
+            offset: u8,
+            data: &[u8],
+        ) -> Option<Arc<std::sync::Barrier>> {
+            self.0.write_config_register(reg_idx, offset, data);
+            None
+        }
+        fn read_config_register(&mut self, reg_idx: u16) -> u32 {
+            self.0.read_reg(reg_idx)
+        }
+    }
+
+    fn mock_dev() -> Arc<Mutex<dyn PciDevice>> {
+        Arc::new(Mutex::new(PciDevMock(PciConfiguration::new_type0(
+            0x42,
+            0x0,
+            0x0,
+            PciClassCode::MassStorageController,
+            PciMassStorageSubclass::SerialScsiController as u8,
+            0x13,
+            0x12,
+        ))))
+    }
 
     #[test]
     fn test_pci_segment_build() {
         let vmm = default_vmm();
         let kvm_vm = vmm.vm.as_kvm().unwrap().clone();
         let pci_irq_slots = &[0u8; 32];
-        let pci_segment = PciSegment::new(0, &kvm_vm, pci_irq_slots).unwrap();
+        let pci_segment = PciSegment::new(0, &kvm_vm, pci_irq_slots, 0).unwrap();
 
         assert_eq!(pci_segment.id, 0);
         assert_eq!(
@@ -491,8 +522,6 @@ mod tests {
         );
         assert_eq!(pci_segment.mmio_config_address, arch::PCI_MMCONFIG_START);
         assert_eq!(pci_segment.proximity_domain, 0);
-        assert_eq!(pci_segment.pci_devices_up, 0);
-        assert_eq!(pci_segment.pci_devices_down, 0);
         assert_eq!(pci_segment.pci_irq_slots, [0u8; 32]);
     }
 
@@ -502,7 +531,7 @@ mod tests {
         let vmm = default_vmm();
         let kvm_vm = vmm.vm.as_kvm().unwrap().clone();
         let pci_irq_slots = &[0u8; 32];
-        let pci_segment = PciSegment::new(0, &kvm_vm, pci_irq_slots).unwrap();
+        let _pci_segment = PciSegment::new(0, &kvm_vm, pci_irq_slots, 0).unwrap();
 
         let mut data = [0u8; u64_to_usize(PCI_CONFIG_IO_PORT_SIZE)];
         kvm_vm.pio_bus.read(PCI_CONFIG_IO_PORT, &mut data).unwrap();
@@ -518,15 +547,34 @@ mod tests {
         let vmm = default_vmm();
         let kvm_vm = vmm.vm.as_kvm().unwrap().clone();
         let pci_irq_slots = &[0u8; 32];
-        let pci_segment = PciSegment::new(0, &kvm_vm, pci_irq_slots).unwrap();
+        let pci_segment = PciSegment::new(0, &kvm_vm, pci_irq_slots, 0).unwrap();
 
-        let mut data = [0u8; u64_to_usize(PCI_MMIO_CONFIG_SIZE_PER_SEGMENT)];
+        let mut data = [0u8; 4];
 
+        // Test that we can access the start and end of the ECAM region.
         kvm_vm
             .common
             .mmio_bus
             .read(pci_segment.mmio_config_address, &mut data)
             .unwrap();
+        kvm_vm
+            .common
+            .mmio_bus
+            .read(
+                pci_segment.mmio_config_address + PCI_MMIO_CONFIG_SIZE_PER_SEGMENT
+                    - data.len() as u64,
+                &mut data,
+            )
+            .unwrap();
+        // Test that accesses outside the ECAM region fail.
+        kvm_vm
+            .common
+            .mmio_bus
+            .read(
+                pci_segment.mmio_config_address - data.len() as u64,
+                &mut data,
+            )
+            .unwrap_err();
         kvm_vm
             .common
             .mmio_bus
@@ -542,18 +590,77 @@ mod tests {
         let vmm = default_vmm();
         let kvm_vm = vmm.vm.as_kvm().unwrap().clone();
         let pci_irq_slots = &[0u8; 32];
-        let pci_segment = PciSegment::new(0, &kvm_vm, pci_irq_slots).unwrap();
+        let pci_segment = PciSegment::new(0, &kvm_vm, pci_irq_slots, 0).unwrap();
 
         // Start checking from device id 1, since 0 is allocated to the Root port.
+        // `next_device_sbdf` only inspects the bus, so the caller must `add_device`
+        // before requesting the next id.
         for dev_id in 1..32 {
             let sbdf = pci_segment.next_device_sbdf().unwrap();
             // In our case we have a single Segment with id 0, which has
             // a single bus with id 0. Also, each device of ours has a
             // single function.
             assert_eq!(sbdf, PciSBDF::new(0, 0, dev_id, 0));
+            let root_bus = pci_segment.pci_buses.root_bus();
+            root_bus
+                .lock()
+                .unwrap()
+                .add_device(dev_id, mock_dev())
+                .unwrap();
         }
 
         // We can only have 32 devices on a segment
         pci_segment.next_device_sbdf().unwrap_err();
+    }
+
+    #[test]
+    fn test_attach_root_ports() {
+        let vmm = default_vmm();
+        let kvm_vm = vmm.vm.as_kvm().unwrap().clone();
+        let mut pci_segment = PciSegment::new(0, &kvm_vm, &[0u8; 32], 2).unwrap();
+
+        // Stand in for a boot device that was attached before the ports are
+        // provisioned, so that it takes the slot right after the host bridge.
+        let boot_device_sbdf = pci_segment.next_device_sbdf().unwrap();
+        assert_eq!(boot_device_sbdf.device(), 1);
+        pci_segment
+            .pci_buses
+            .root_bus()
+            .lock()
+            .unwrap()
+            .add_device(boot_device_sbdf.device(), mock_dev())
+            .unwrap();
+
+        pci_segment.attach_root_ports(&kvm_vm).unwrap();
+        assert_eq!(pci_segment.root_ports.len(), 2);
+
+        for (index, port) in pci_segment.root_ports.iter().enumerate() {
+            // The ports follow the boot device rather than displacing it, ...
+            let expected_slot = u8::try_from(index).unwrap() + boot_device_sbdf.device() + 1;
+            let root_bus = pci_segment.pci_buses.root_bus();
+            let bus = root_bus.lock().unwrap();
+            assert!(bus.get_device(expected_slot).is_some());
+
+            // ... while the secondary bus numbers are handed out by port index,
+            // so they stay contiguous from 1 whatever slots the ports occupy.
+            let secondary_bus = port.lock().unwrap().secondary_bus();
+            assert_eq!(secondary_bus, u8::try_from(index).unwrap() + 1);
+            // Each secondary bus exists in the topology and starts out empty.
+            let bus = pci_segment.pci_buses.get(secondary_bus).unwrap();
+            assert!(bus.lock().unwrap().get_device(0).is_none());
+        }
+    }
+
+    #[test]
+    fn test_attach_root_ports_none_by_default() {
+        let vmm = default_vmm();
+        let kvm_vm = vmm.vm.as_kvm().unwrap().clone();
+        let mut pci_segment = PciSegment::new(0, &kvm_vm, &[0u8; 32], 0).unwrap();
+
+        pci_segment.attach_root_ports(&kvm_vm).unwrap();
+        assert!(pci_segment.root_ports.is_empty());
+        // Only the host bridge is on the root bus.
+        let root_bus = pci_segment.pci_buses.root_bus();
+        assert_eq!(root_bus.lock().unwrap().next_device_id().unwrap(), 1);
     }
 }

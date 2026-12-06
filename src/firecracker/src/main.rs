@@ -108,7 +108,7 @@ fn main() -> ExitCode {
     let result = main_exec();
     if let Err(err) = result {
         error_unrestricted!("{err}");
-        eprintln!("Error: {err:?}");
+        eprintln!("Error: {err}");
         let exit_code = FcExitCode::from(err) as u8;
         error_unrestricted!("Firecracker exiting with error. exit_code={exit_code}");
         ExitCode::from(exit_code)
@@ -371,6 +371,8 @@ fn main_exec() -> Result<(), MainError> {
     if let Some(metrics_path) = arguments.single_value("metrics-path") {
         let metrics_config = MetricsConfig {
             metrics_path: PathBuf::from(metrics_path),
+            emit_id: false,
+            properties: None,
         };
         init_metrics(metrics_config).map_err(MainError::MetricsInitialization)?;
     }
@@ -592,17 +594,34 @@ fn build_microvm_from_json(
     mmds_size_limit: usize,
     metadata_json: Option<&str>,
 ) -> Result<Arc<Mutex<vmm::Vmm>>, BuildFromJsonError> {
-    let mut vm_resources =
-        VmResources::from_json(&config_json, &instance_info, mmds_size_limit, metadata_json)
-            .map_err(BuildFromJsonError::ParseFromJson)?;
-    vm_resources.boot_timer = boot_timer_enabled;
-    vm_resources.pci_enabled = pci_enabled;
-    let vmm = vmm::builder::build_and_boot_microvm(
+    let vmm_config = serde_json::from_slice(config_json.as_bytes())
+        .map_err(|err| BuildFromJsonError::ParseFromJson(err.into()))?;
+    let mut vm_resources = VmResources::from_config(
+        vmm_config,
         &instance_info,
-        &vm_resources,
-        event_manager,
-        seccomp_filters,
+        mmds_size_limit,
+        metadata_json,
+        pci_enabled,
     )
+    .map_err(BuildFromJsonError::ParseFromJson)?;
+    vm_resources.boot_timer = boot_timer_enabled;
+    let vmm = if let Some(enclave_config) = &vm_resources.enclave {
+        vmm::nitro_enclave::enclave_builder::build_and_boot_enclave(
+            &instance_info,
+            &vm_resources,
+            enclave_config,
+            event_manager,
+            seccomp_filters,
+        )
+        .map_err(StartMicrovmError::from)
+    } else {
+        vmm::builder::build_and_boot_microvm(
+            &instance_info,
+            &vm_resources,
+            event_manager,
+            seccomp_filters,
+        )
+    }
     .map_err(BuildFromJsonError::StartMicroVM)?;
 
     info_unrestricted!("Successfully started microvm that was configured from one single json");
@@ -616,6 +635,10 @@ enum RunWithoutApiError {
     Shutdown(FcExitCode),
     /// Failed to build MicroVM from Json: {0}
     BuildMicroVMFromJson(BuildFromJsonError),
+    /// Missing vmm seccomp filter
+    MissingSeccompFilter,
+    /// Failed to install vmm seccomp filter: {0}
+    SeccompFilter(vmm::seccomp::InstallationError),
 }
 
 fn run_without_api(
@@ -647,6 +670,14 @@ fn run_without_api(
     )
     .map_err(RunWithoutApiError::BuildMicroVMFromJson)?;
 
+    // INVARIANT: seccomp must be applied before entering the event loop.
+    vmm::seccomp::apply_filter(
+        seccomp_filters
+            .get("vmm")
+            .ok_or(RunWithoutApiError::MissingSeccompFilter)?,
+    )
+    .map_err(RunWithoutApiError::SeccompFilter)?;
+
     // Start the metrics.
     firecracker_metrics
         .lock()
@@ -659,7 +690,10 @@ fn run_without_api(
             .run()
             .expect("Failed to start the event manager");
 
-        match vmm.lock().unwrap().shutdown_exit_code() {
+        let mut locked_vmm = vmm.lock().expect("Poisoned lock");
+        locked_vmm.complete_hotplug_removals(&mut event_manager);
+
+        match locked_vmm.shutdown_exit_code() {
             Some(FcExitCode::Ok) => break,
             Some(exit_code) => return Err(RunWithoutApiError::Shutdown(exit_code)),
             None => continue,

@@ -1,16 +1,21 @@
 // Copyright 2018 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 use std::fmt::Debug;
+use std::num::NonZeroU16;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::arch::MAX_GUEST_MEM_SIZE;
 use crate::cpu_config::templates::{CpuTemplateType, CustomCpuTemplate, StaticCpuTemplate};
+use crate::pci::bus::MAX_PCI_BUSES;
+use crate::utils::checked_mib_to_bytes;
+use crate::vmm_config::snapshot::{MemBackendConfig, MemBackendType};
 
 /// The default memory size of the VM, in MiB.
 pub const DEFAULT_MEM_SIZE_MIB: usize = 128;
-/// Firecracker aims to support small scale workloads only, so limit the maximum
-/// vCPUs supported.
-pub const MAX_SUPPORTED_VCPUS: u8 = 32;
+/// The maximum number of PCIe hot-plug ports. Each port starts a secondary bus,
+/// and the root bus takes one of the bus numbers.
+pub const MAX_PCIE_HOTPLUG_PORTS: u8 = MAX_PCI_BUSES - 1;
 
 /// Errors associated with configuring the microVM.
 #[rustfmt::skip]
@@ -18,25 +23,35 @@ pub const MAX_SUPPORTED_VCPUS: u8 = 32;
 pub enum MachineConfigError {
     /// The memory size (MiB) is smaller than the previously set balloon device target size.
     IncompatibleBalloonSize,
-    /// The memory size (MiB) is either 0, or not a multiple of the configured page size.
+    /// The memory size (MiB) is either 0, not a multiple of the configured page size, or exceeds the architectural maximum.
     InvalidMemorySize,
-    /// The number of vCPUs must be greater than 0, less than {MAX_SUPPORTED_VCPUS:} and must be 1 or an even number if SMT is enabled.
+    /// The number of vCPUs must be greater than 0 and must be 1 or an even number if SMT is enabled.
     InvalidVcpuCount,
     /// Could not get the configuration of the previously installed balloon device to validate the memory size.
     InvalidVmState,
+    /// Invalid queue count {1} for device {0}; cannot exceed the configured vCPU count {2}.
+    InvalidQueueCount(String, u16, u16),
     /// Enabling simultaneous multithreading is not supported on aarch64.
     #[cfg(target_arch = "aarch64")]
     SmtNotSupported,
     /// Could not determine host kernel version when checking hugetlbfs compatibility
     KernelVersion,
+    /// The number of PCIe hot-plug ports must be at most {MAX_PCIE_HOTPLUG_PORTS:}.
+    InvalidPcieHotplugPorts,
+    /// PCIe hot-plug ports require `--enable-pci`.
+    PcieHotplugPortsRequirePci,
+    /// Only the `SharedMemfd` backend type is valid for `mem_backend` in the machine configuration.
+    InvalidMemBackend,
 }
 
 /// Describes the possible (huge)page configurations for a microVM's memory.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HugePageConfig {
-    /// Do not use hugepages, e.g. back guest memory by 4K
+    /// Back guest memory by 4K pages, no hugepage behavior
     #[default]
     None,
+    /// Use madvise(MADV_HUGEPAGE) for transparent huge pages
+    Transparent,
     /// Back guest memory by 2MB hugetlbfs pages
     #[serde(rename = "2M")]
     Hugetlbfs2M,
@@ -49,6 +64,10 @@ impl HugePageConfig {
         let divisor = match self {
             // Any integer memory size expressed in MiB will be a multiple of 4096KiB.
             HugePageConfig::None => 1,
+            // Note: THP technically supports memory not multiple of 2MB, however that disables some optimizations done
+            // by the kernel (e.g. automatic memory alignment on Linux 6.4+).
+            // To avoid performance/fragmentation surprises, having a memory multiple of 2MB is wiser.
+            HugePageConfig::Transparent => 2,
             HugePageConfig::Hugetlbfs2M => 2,
         };
 
@@ -59,8 +78,17 @@ impl HugePageConfig {
     /// create a mapping backed by huge pages as described by this [`HugePageConfig`].
     pub fn mmap_flags(&self) -> libc::c_int {
         match self {
-            HugePageConfig::None => 0,
+            HugePageConfig::None | HugePageConfig::Transparent => 0,
             HugePageConfig::Hugetlbfs2M => libc::MAP_HUGETLB | libc::MAP_HUGE_2MB,
+        }
+    }
+
+    /// Returns the flags required to pass to [libc::madvise], after allocating anonymous guest memory.
+    /// Note: returning [libc::MADV_NORMAL] might skip the call to `madvise` entirely.
+    pub fn madvise_flags(&self) -> libc::c_int {
+        match self {
+            HugePageConfig::Transparent => libc::MADV_HUGEPAGE,
+            HugePageConfig::None | HugePageConfig::Hugetlbfs2M => libc::MADV_NORMAL,
         }
     }
 
@@ -72,7 +100,7 @@ impl HugePageConfig {
     /// Gets the page size in bytes of this [`HugePageConfig`].
     pub fn page_size(&self) -> usize {
         match self {
-            HugePageConfig::None => 4096,
+            HugePageConfig::None | HugePageConfig::Transparent => 4096,
             HugePageConfig::Hugetlbfs2M => 2 * 1024 * 1024,
         }
     }
@@ -81,7 +109,7 @@ impl HugePageConfig {
 impl From<HugePageConfig> for Option<memfd::HugetlbSize> {
     fn from(value: HugePageConfig) -> Self {
         match value {
-            HugePageConfig::None => None,
+            HugePageConfig::None | HugePageConfig::Transparent => None,
             HugePageConfig::Hugetlbfs2M => Some(memfd::HugetlbSize::Huge2MB),
         }
     }
@@ -92,7 +120,7 @@ impl From<HugePageConfig> for Option<memfd::HugetlbSize> {
 #[serde(deny_unknown_fields)]
 pub struct MachineConfig {
     /// Number of vcpu to start.
-    pub vcpu_count: u8,
+    pub vcpu_count: u16,
     /// The memory size in MiB.
     pub mem_size_mib: usize,
     /// Enables or disabled SMT.
@@ -113,6 +141,17 @@ pub struct MachineConfig {
     /// Configures what page size Firecracker should use to back guest memory.
     #[serde(default)]
     pub huge_pages: HugePageConfig,
+    /// Number of PCIe root ports to create.
+    #[serde(default)]
+    pub pcie_hotplug_ports: u8,
+    /// Memory backend to share guest memory with at boot. Only `SharedMemfd` is accepted here:
+    /// guest memory is then backed by a single memfd, handed to the process listening on
+    /// `backend_path` before the microVM starts.
+    ///
+    /// On a microVM restored from a snapshot, this is the backend given to
+    /// `PUT /snapshot/load`, of any type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_backend: Option<MemBackendConfig>,
     /// GDB socket address.
     #[cfg(feature = "gdb")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,6 +194,8 @@ impl Default for MachineConfig {
             cpu_template: None,
             track_dirty_pages: false,
             huge_pages: HugePageConfig::None,
+            pcie_hotplug_ports: 0,
+            mem_backend: None,
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
         }
@@ -172,7 +213,7 @@ impl Default for MachineConfig {
 pub struct MachineConfigUpdate {
     /// Number of vcpu to start.
     #[serde(default)]
-    pub vcpu_count: Option<u8>,
+    pub vcpu_count: Option<u16>,
     /// The memory size in MiB.
     #[serde(default)]
     pub mem_size_mib: Option<usize>,
@@ -188,6 +229,14 @@ pub struct MachineConfigUpdate {
     /// Configures what page size Firecracker should use to back guest memory.
     #[serde(default)]
     pub huge_pages: Option<HugePageConfig>,
+    /// Number of PCIe root ports to create.
+    #[serde(default)]
+    pub pcie_hotplug_ports: Option<u8>,
+    /// Memory backend to share guest memory with at boot. `None` leaves the current value;
+    /// `Some(None)` removes the backend: a `PUT` without the field, or a `PATCH` with
+    /// `"mem_backend": null`.
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub mem_backend: Option<Option<MemBackendConfig>>,
     /// GDB socket address.
     #[cfg(feature = "gdb")]
     #[serde(default)]
@@ -203,6 +252,16 @@ impl MachineConfigUpdate {
     }
 }
 
+/// Deserializes a present field as `Some(value)`, so that `null` becomes `Some(None)` instead of
+/// the `None` serde uses for a missing field.
+fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 impl From<MachineConfig> for MachineConfigUpdate {
     fn from(cfg: MachineConfig) -> Self {
         MachineConfigUpdate {
@@ -212,6 +271,8 @@ impl From<MachineConfig> for MachineConfigUpdate {
             cpu_template: cfg.static_template(),
             track_dirty_pages: Some(cfg.track_dirty_pages),
             huge_pages: Some(cfg.huge_pages),
+            pcie_hotplug_ports: Some(cfg.pcie_hotplug_ports),
+            mem_backend: Some(cfg.mem_backend),
             #[cfg(feature = "gdb")]
             gdb_socket_path: cfg.gdb_socket_path,
         }
@@ -249,7 +310,7 @@ impl MachineConfig {
             return Err(MachineConfigError::SmtNotSupported);
         }
 
-        if vcpu_count == 0 || vcpu_count > MAX_SUPPORTED_VCPUS {
+        if vcpu_count == 0 {
             return Err(MachineConfigError::InvalidVcpuCount);
         }
 
@@ -262,8 +323,16 @@ impl MachineConfig {
         let mem_size_mib = update.mem_size_mib.unwrap_or(self.mem_size_mib);
         let page_config = update.huge_pages.unwrap_or(self.huge_pages);
 
-        if mem_size_mib == 0 || !page_config.is_valid_mem_size(mem_size_mib) {
+        if mem_size_mib == 0
+            || checked_mib_to_bytes(mem_size_mib).is_none_or(|bytes| bytes > MAX_GUEST_MEM_SIZE)
+            || !page_config.is_valid_mem_size(mem_size_mib)
+        {
             return Err(MachineConfigError::InvalidMemorySize);
+        }
+
+        let pcie_hotplug_ports = update.pcie_hotplug_ports.unwrap_or(self.pcie_hotplug_ports);
+        if pcie_hotplug_ports > MAX_PCIE_HOTPLUG_PORTS {
+            return Err(MachineConfigError::InvalidPcieHotplugPorts);
         }
 
         let cpu_template = match update.cpu_template {
@@ -272,6 +341,16 @@ impl MachineConfig {
             Some(other) => Some(CpuTemplateType::Static(other)),
         };
 
+        let mem_backend = match &update.mem_backend {
+            None => self.mem_backend.clone(),
+            Some(mem_backend) => mem_backend.clone(),
+        };
+        if let Some(backend) = &mem_backend
+            && backend.backend_type != MemBackendType::SharedMemfd
+        {
+            return Err(MachineConfigError::InvalidMemBackend);
+        }
+
         Ok(MachineConfig {
             vcpu_count,
             mem_size_mib,
@@ -279,16 +358,54 @@ impl MachineConfig {
             cpu_template,
             track_dirty_pages: update.track_dirty_pages.unwrap_or(self.track_dirty_pages),
             huge_pages: page_config,
+            pcie_hotplug_ports,
+            mem_backend,
             #[cfg(feature = "gdb")]
             gdb_socket_path: update.gdb_socket_path.clone(),
         })
+    }
+
+    pub(crate) fn validate_num_queues(
+        &self,
+        id: &str,
+        num_queues: Option<NonZeroU16>,
+    ) -> Result<(), MachineConfigError> {
+        let Some(num_queues) = num_queues else {
+            return Ok(());
+        };
+        if num_queues.get() > self.vcpu_count {
+            return Err(MachineConfigError::InvalidQueueCount(
+                id.to_owned(),
+                num_queues.get(),
+                self.vcpu_count,
+            ));
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU16;
+    use std::path::PathBuf;
+
     use crate::cpu_config::templates::{CpuTemplateType, CustomCpuTemplate, StaticCpuTemplate};
-    use crate::vmm_config::machine_config::MachineConfig;
+    use crate::vmm_config::machine_config::{
+        MachineConfig, MachineConfigError, MachineConfigUpdate,
+    };
+    use crate::vmm_config::snapshot::{MemBackendConfig, MemBackendType};
+
+    #[test]
+    fn test_mem_size_byte_count_must_fit_usize() {
+        let update = MachineConfigUpdate {
+            mem_size_mib: Some((usize::MAX >> 20) + 1),
+            ..MachineConfigUpdate::from(MachineConfig::default())
+        };
+        assert_eq!(
+            MachineConfig::default().update(&update),
+            Err(MachineConfigError::InvalidMemorySize)
+        );
+    }
 
     // Ensure the special (de)serialization logic for the cpu_template field works:
     // only static cpu templates can be specified via the machine-config endpoint, but
@@ -334,5 +451,88 @@ mod tests {
         let deserialized = serde_json::from_str::<MachineConfig>(&serialized).unwrap();
 
         assert!(deserialized.cpu_template.is_none());
+    }
+
+    #[test]
+    fn test_validate_num_queues() {
+        let mconfig = MachineConfig {
+            vcpu_count: 4,
+            ..Default::default()
+        };
+
+        mconfig.validate_num_queues("dev", None).unwrap();
+        mconfig
+            .validate_num_queues("dev", NonZeroU16::new(1))
+            .unwrap();
+        mconfig
+            .validate_num_queues("dev", NonZeroU16::new(4))
+            .unwrap();
+        assert_eq!(
+            mconfig.validate_num_queues("dev", NonZeroU16::new(5)),
+            Err(MachineConfigError::InvalidQueueCount(
+                "dev".to_string(),
+                5,
+                4
+            ))
+        );
+    }
+
+    #[test]
+    fn test_mem_backend() {
+        let backend = |backend_type| MemBackendConfig {
+            backend_path: PathBuf::from("/backend.sock"),
+            backend_type,
+        };
+
+        // Only `SharedMemfd` makes sense at boot: `File` and `Uffd` describe how memory is
+        // populated on restore.
+        let base = MachineConfig::default();
+        for backend_type in [MemBackendType::File, MemBackendType::Uffd] {
+            let update = MachineConfigUpdate {
+                mem_backend: Some(Some(backend(backend_type))),
+                ..Default::default()
+            };
+            assert_eq!(
+                base.update(&update).unwrap_err(),
+                MachineConfigError::InvalidMemBackend
+            );
+        }
+
+        let update = MachineConfigUpdate {
+            mem_backend: Some(Some(backend(MemBackendType::SharedMemfd))),
+            ..Default::default()
+        };
+        let with_backend = base.update(&update).unwrap();
+        assert_eq!(
+            with_backend.mem_backend,
+            Some(backend(MemBackendType::SharedMemfd))
+        );
+
+        // An update that does not mention the backend leaves it in place. A `PUT` without it (a
+        // full `MachineConfig`, converted) and a `PATCH` with `null` remove it.
+        let update = serde_json::from_str::<MachineConfigUpdate>(r#"{"vcpu_count": 2}"#).unwrap();
+        assert_eq!(update.mem_backend, None);
+        let updated = with_backend.update(&update).unwrap();
+        assert_eq!(updated.mem_backend, with_backend.mem_backend);
+        let put = MachineConfigUpdate::from(MachineConfig::default());
+        assert_eq!(put.mem_backend, Some(None));
+        assert_eq!(with_backend.update(&put).unwrap().mem_backend, None);
+        let patch =
+            serde_json::from_str::<MachineConfigUpdate>(r#"{"mem_backend": null}"#).unwrap();
+        assert_eq!(patch.mem_backend, Some(None));
+        assert!(!patch.is_empty());
+        assert_eq!(with_backend.update(&patch).unwrap().mem_backend, None);
+
+        // The field round-trips through JSON (configuration file, `GET /machine-config`) and is
+        // left out when unset.
+        let serialized = serde_json::to_string(&with_backend).unwrap();
+        assert!(serialized.contains("\"backend_type\":\"SharedMemfd\""));
+        let deserialized = serde_json::from_str::<MachineConfig>(&serialized).unwrap();
+        assert_eq!(deserialized.mem_backend, with_backend.mem_backend);
+        assert!(
+            !serde_json::to_string(&MachineConfig::default())
+                .unwrap()
+                .contains("mem_backend")
+        );
     }
 }

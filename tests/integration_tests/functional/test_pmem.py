@@ -5,13 +5,29 @@
 import json
 import os
 import re
+from pathlib import Path
 
 import pytest
 
 import host_tools.drive as drive_tools
-from framework import utils
+from framework import utils, utils_wait
+from framework.artifacts import (
+    ACPI_GUEST_KERNELS,
+    GUEST_KERNEL_DEFAULT,
+    pin_guest_kernel,
+    pin_rootfs_mode,
+)
+from framework.utils_hugepages import HugePagesConfig
+from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
 ALIGNMENT = 2 << 20
+
+pytestmark = [
+    pytest.mark.parametrize(
+        "huge_pages", [HugePagesConfig.NONE, HugePagesConfig.TRANSPARENT]
+    ),
+    pin_vm_backend(VM_BACKEND_KVM),
+]
 
 
 def align(size: int) -> int:
@@ -49,13 +65,13 @@ def check_pmem_exist(vm, index, root, read_only, size, extension):
     assert False
 
 
-def test_pmem_zero_size_backing_file(uvm_plain_any):
+def test_pmem_zero_size_backing_file(uvm, huge_pages):
     """
     Test that a pmem device with a zero-sized backing file fails at boot time.
     """
-    vm = uvm_plain_any
+    vm = uvm
     vm.spawn()
-    vm.basic_config(add_root_device=True)
+    vm.basic_config(add_root_device=True, huge_pages=huge_pages)
 
     zero_size_path = os.path.join(vm.fsfiles, "zero_scratch")
     utils.check_output(f"touch {zero_size_path}")
@@ -68,15 +84,15 @@ def test_pmem_zero_size_backing_file(uvm_plain_any):
         vm.start()
 
 
-def test_pmem_add(uvm_plain_any, microvm_factory):
+def test_pmem_add(uvm, huge_pages, microvm_factory):
     """
     Test addition of pmem devices to the VM and
     writes persistance
     """
 
-    vm = uvm_plain_any
+    vm = uvm
     vm.spawn()
-    vm.basic_config(add_root_device=True)
+    vm.basic_config(add_root_device=True, huge_pages=huge_pages)
     vm.add_net_iface()
 
     # Pmem should work with non 2MB aligned files as well
@@ -119,20 +135,21 @@ def test_pmem_add(uvm_plain_any, microvm_factory):
     assert stdout.strip() == test_string
 
 
-def test_pmem_add_as_root_rw(uvm_plain_any, rootfs_rw, microvm_factory):
+@pin_rootfs_mode("rw")
+def test_pmem_add_as_root_rw(uvm, huge_pages, rootfs, microvm_factory):
     """
     Test addition of a single root pmem device in read-write mode
     """
 
-    vm = uvm_plain_any
+    vm = uvm
     vm.memory_monitor = None
     vm.monitors = []
     vm.spawn()
-    vm.basic_config(add_root_device=False)
+    vm.basic_config(add_root_device=False, huge_pages=huge_pages)
     vm.add_net_iface()
 
-    rootfs_size = os.path.getsize(rootfs_rw)
-    vm.add_pmem("pmem", rootfs_rw, True, False)
+    rootfs_size = os.path.getsize(rootfs)
+    vm.add_pmem("pmem", rootfs, True, False)
     vm.start()
 
     check_pmem_exist(vm, 0, True, False, align(rootfs_size), "ext4")
@@ -142,16 +159,16 @@ def test_pmem_add_as_root_rw(uvm_plain_any, rootfs_rw, microvm_factory):
     check_pmem_exist(restored_vm, 0, True, False, align(rootfs_size), "ext4")
 
 
-def test_pmem_add_as_root_ro(uvm_plain_any, rootfs, microvm_factory):
+def test_pmem_add_as_root_ro(uvm, huge_pages, rootfs, microvm_factory):
     """
     Test addition of a single root pmem device in read-only mode
     """
 
-    vm = uvm_plain_any
+    vm = uvm
     vm.memory_monitor = None
     vm.monitors = []
     vm.spawn()
-    vm.basic_config(add_root_device=False)
+    vm.basic_config(add_root_device=False, huge_pages=huge_pages)
     vm.add_net_iface()
 
     rootfs_size = os.path.getsize(rootfs)
@@ -180,10 +197,14 @@ def outside_rssanon(vm) -> int:
     return int(stdout.split()[1])
 
 
+@pin_rootfs_mode("rw")
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
 def test_pmem_dax_memory_saving(
     microvm_factory,
-    guest_kernel_acpi,
-    rootfs_rw,
+    vm_backend,
+    guest_kernel,
+    rootfs,
+    huge_pages,
 ):
     """
     Test that booting from pmem with DAX enabled indeed saves memory in the
@@ -192,10 +213,10 @@ def test_pmem_dax_memory_saving(
 
     # Boot from a block device
     vm = microvm_factory.build(
-        guest_kernel_acpi, rootfs_rw, pci=True, monitor_memory=False
+        guest_kernel, rootfs, pci=True, backend=vm_backend, monitor_memory=False
     )
     vm.spawn()
-    vm.basic_config()
+    vm.basic_config(huge_pages=huge_pages)
     vm.add_net_iface()
     vm.start()
     block_cache_usage = inside_buff_cache(vm)
@@ -203,15 +224,16 @@ def test_pmem_dax_memory_saving(
 
     # Boot from pmem with DAX enabled for root device
     vm_pmem = microvm_factory.build(
-        guest_kernel_acpi, rootfs_rw, pci=True, monitor_memory=False
+        guest_kernel, rootfs, pci=True, backend=vm_backend, monitor_memory=False
     )
     vm_pmem.spawn()
     vm_pmem.basic_config(
         add_root_device=False,
         boot_args="reboot=k panic=1 nomodule swiotlb=noforce console=ttyS0 rootflags=dax",
+        huge_pages=huge_pages,
     )
     vm_pmem.add_net_iface()
-    vm_pmem.add_pmem("pmem", rootfs_rw, True, False)
+    vm_pmem.add_pmem("pmem", rootfs, True, False)
     vm_pmem.start()
     pmem_cache_usage = inside_buff_cache(vm_pmem)
     pmem_rss_usage = outside_rssanon(vm_pmem)
@@ -226,3 +248,102 @@ def test_pmem_dax_memory_saving(
     assert (
         pmem_rss_usage < block_rss_usage
     ), f"{block_cache_usage} <= {pmem_cache_usage}"
+
+
+def test_device_reset(uvm, huge_pages):
+    """
+    Test that virtio-pmem device reset works.
+    """
+    vm = uvm
+    vm.spawn()
+    vm.basic_config(add_root_device=True, huge_pages=huge_pages)
+    vm.add_net_iface()
+
+    fs = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "scratch"), size=2)
+    vm.add_pmem("pmem_scratch", fs.path, False, False)
+    vm.start()
+
+    # Verify the pmem device is accessible.
+    vm.ssh.check_output("ls /dev/pmem0")
+
+    virtio_dev = vm.ssh.check_output(
+        "basename $(realpath /sys/block/pmem0/device/../../..)"
+    ).stdout.strip()
+
+    vm.ssh.check_output(
+        f"echo {virtio_dev} > /sys/bus/virtio/drivers/virtio_pmem/unbind"
+    )
+
+    # Verify the device is gone.
+    ret = vm.ssh.run("ls /dev/pmem0")
+    assert ret.returncode != 0
+
+    # Rebind and verify the device is functional.
+    vm.ssh.check_output(f"echo {virtio_dev} > /sys/bus/virtio/drivers/virtio_pmem/bind")
+    # The NVDIMM subsystem creates the device node asynchronously after driver
+    # probe, so we need to wait for it.
+    utils_wait.wait_for_guest_cmd(vm, "ls /dev/pmem0")
+    vm.ssh.check_output("mount /dev/pmem0 /tmp")
+    vm.ssh.check_output("echo reset_test > /tmp/testfile")
+    ret = vm.ssh.check_output("cat /tmp/testfile")
+    assert "reset_test" in ret.stdout
+    vm.ssh.check_output("umount /tmp")
+
+
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_pmem_override_on_restore(uvm_configured, microvm_factory):
+    """
+    Test that we can restore a snapshot and point its pmem device to a
+    different backing file.
+    """
+    pmem_size = 2 << 20
+    vm = uvm_configured
+    pmem = Path(vm.path) / "pmem"
+    pmem.write_bytes(bytes(pmem_size))
+    vm.add_pmem("pmem", pmem)
+    vm.add_net_iface()
+    vm.start()
+    snapshot = vm.snapshot_full()
+    vm.kill()
+
+    restored_vm = microvm_factory.build()
+    restored_vm.spawn()
+
+    # Only the new backing file holds the marker, so the guest reads it only if
+    # the override applies.
+    marker = b"pmem_override_marker"
+    pmem_copy = Path(restored_vm.path) / "pmem_moved"
+    pmem_copy.write_bytes(marker.ljust(pmem_size, b"\0"))
+
+    restored_vm.restore_from_snapshot(
+        snapshot, resume=True, pmem_overrides={"pmem": pmem_copy}
+    )
+
+    # Bypass the guest page cache, which may hold the old contents of the device.
+    _, stdout, _ = restored_vm.ssh.check_output(
+        f"dd if=/dev/pmem0 bs=4096 count=1 iflag=direct status=none | head -c {len(marker)}"
+    )
+    assert stdout == marker.decode()
+
+
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_pmem_override_unknown_device(uvm_configured, microvm_factory):
+    """
+    Test that restoring a snapshot fails if a pmem override targets a pmem
+    device that the snapshot does not contain.
+    """
+    vm = uvm_configured
+    vm.start()
+    snapshot = vm.snapshot_full()
+    vm.kill()
+
+    restored_vm = microvm_factory.build()
+    restored_vm.spawn()
+
+    # The failed snapshot load causes Firecracker to exit.
+    with pytest.raises(RuntimeError, match="Unknown Pmem Device"):
+        restored_vm.restore_from_snapshot(
+            snapshot, pmem_overrides={"pmem": snapshot.disks["rootfs"]}
+        )
+
+    restored_vm.mark_killed()

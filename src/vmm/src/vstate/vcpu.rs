@@ -7,8 +7,9 @@
 
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{Ordering, fence};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Barrier};
+use std::time::Duration;
 use std::{fmt, io, thread};
 
 use kvm_bindings::{KVM_SYSTEM_EVENT_RESET, KVM_SYSTEM_EVENT_SHUTDOWN};
@@ -25,12 +26,14 @@ use crate::gdb::target::{GdbTargetError, get_raw_tid};
 use crate::logger::{IncMetric, METRICS, error, info, warn};
 use crate::seccomp::{BpfProgram, BpfProgramRef};
 use crate::utils::signal::{Killable, register_signal_handler, sigrtmin};
-use crate::utils::sm::StateMachine;
 use crate::vstate::bus::Bus;
 use crate::vstate::vm::KvmVm;
 
 /// Signal number (SIGRTMIN) used to kick Vcpus.
 pub const VCPU_RTSIG_OFFSET: i32 = 0;
+
+/// Maximum time to wait for a vCPU thread to exit when dropping its handle.
+const VCPU_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Errors associated with the wrappers over KVM ioctls.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -39,6 +42,8 @@ pub enum VcpuError {
     VcpuConfig(GuestConfigError),
     /// Received error signaling kvm exit: {0}
     FaultyKvmExit(String),
+    /// Failed to create KvmVcpu: {0}
+    KvmVcpu(KvmVcpuError),
     /// Failed to signal vcpu: {0}
     SignalVcpu(vmm_sys_util::errno::Error),
     /// Unexpected kvm exit received: {0}
@@ -49,7 +54,7 @@ pub enum VcpuError {
     VcpuSpawn(io::Error),
     /// Vcpu not present in TLS
     VcpuTlsNotPresent,
-    /// Error with gdb request sent
+    /// Error with gdb request sent: {0}
     #[cfg(feature = "gdb")]
     GdbRequest(GdbTargetError),
 }
@@ -77,9 +82,9 @@ pub enum StartThreadedError {
 /// Error type for [`Vcpu::copy_kvm_vcpu_fd`].
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum CopyKvmFdError {
-    /// Error with libc dup of kvm Vcpu fd
+    /// Error with libc dup of kvm Vcpu fd: {0}
     DupError(#[from] std::io::Error),
-    /// Error creating the Vcpu from the duplicated Vcpu fd
+    /// Error creating the Vcpu from the duplicated Vcpu fd: {0}
     CreateVcpuError(#[from] kvm_ioctls::Error),
 }
 
@@ -102,6 +107,17 @@ pub struct Vcpu {
     response_receiver: Option<Receiver<VcpuResponse>>,
     /// The transmitting end of the responses channel owned by the vcpu side.
     response_sender: Sender<VcpuResponse>,
+}
+
+/// States of the vCPU thread's run loop.
+#[derive(Debug)]
+enum VcpuRunState {
+    /// The vCPU is executing guest code via `KVM_RUN`.
+    Running,
+    /// The vCPU is paused, waiting for events.
+    Paused,
+    /// The vCPU thread's run loop has finished; the thread will exit.
+    Finished,
 }
 
 impl Vcpu {
@@ -127,7 +143,7 @@ impl Vcpu {
     pub fn new(index: u8, vm: &KvmVm, exit_evt: EventFd) -> Result<Self, VcpuError> {
         let (event_sender, event_receiver) = channel();
         let (response_sender, response_receiver) = channel();
-        let kvm_vcpu = KvmVcpu::new(index, vm).unwrap();
+        let kvm_vcpu = KvmVcpu::new(index, vm).map_err(VcpuError::KvmVcpu)?;
 
         Ok(Vcpu {
             exit_evt,
@@ -212,11 +228,18 @@ impl Vcpu {
         }
 
         // Start running the machine state in the `Paused` state.
-        StateMachine::run(self, Self::paused);
+        let mut state = VcpuRunState::Paused;
+        loop {
+            state = match state {
+                VcpuRunState::Running => self.running(),
+                VcpuRunState::Paused => self.paused(),
+                VcpuRunState::Finished => break,
+            };
+        }
     }
 
     // This is the main loop of the `Running` state.
-    fn running(&mut self) -> StateMachine<Self> {
+    fn running(&mut self) -> VcpuRunState {
         // This loop is here just for optimizing the emulation path.
         // No point in ticking the state machine if there are no external events.
         loop {
@@ -234,7 +257,7 @@ impl Vcpu {
                 Ok(VcpuEmulation::Paused) => {
                     #[cfg(target_arch = "x86_64")]
                     self.kvm_vcpu.kvmclock_ctrl();
-                    return StateMachine::next(Self::paused);
+                    return VcpuRunState::Paused;
                 }
                 // Emulation errors lead to vCPU exit.
                 Err(_) => return self.exit(FcExitCode::GenericError),
@@ -242,7 +265,7 @@ impl Vcpu {
         }
 
         // By default don't change state.
-        let mut state = StateMachine::next(Self::running);
+        let mut state = VcpuRunState::Running;
 
         // Break this emulation loop on any transition request/external event.
         match self.event_receiver.try_recv() {
@@ -257,7 +280,7 @@ impl Vcpu {
                 self.kvm_vcpu.kvmclock_ctrl();
 
                 // Move to 'paused' state.
-                state = StateMachine::next(Self::paused);
+                state = VcpuRunState::Paused;
             }
             Ok(VcpuEvent::Resume) => {
                 self.response_sender
@@ -280,7 +303,7 @@ impl Vcpu {
                     )))
                     .expect("vcpu channel unexpectedly closed");
             }
-            Ok(VcpuEvent::Finish) => return StateMachine::finish(),
+            Ok(VcpuEvent::Finish) => return VcpuRunState::Finished,
             // Unhandled exit of the other end.
             Err(TryRecvError::Disconnected) => {
                 // Move to 'exited' state.
@@ -294,7 +317,7 @@ impl Vcpu {
     }
 
     // This is the main loop of the `Paused` state.
-    fn paused(&mut self) -> StateMachine<Self> {
+    fn paused(&mut self) -> VcpuRunState {
         match self.event_receiver.recv() {
             // Paused ---- Resume ----> Running
             Ok(VcpuEvent::Resume) => {
@@ -309,13 +332,13 @@ impl Vcpu {
                     .send(VcpuResponse::Resumed)
                     .expect("vcpu channel unexpectedly closed");
                 // Move to 'running' state.
-                StateMachine::next(Self::running)
+                VcpuRunState::Running
             }
             Ok(VcpuEvent::Pause) => {
                 self.response_sender
                     .send(VcpuResponse::Paused)
                     .expect("vcpu channel unexpectedly closed");
-                StateMachine::next(Self::paused)
+                VcpuRunState::Paused
             }
             Ok(VcpuEvent::SaveState) => {
                 // Save vcpu state.
@@ -332,7 +355,7 @@ impl Vcpu {
                             .expect("vcpu channel unexpectedly closed");
                     });
 
-                StateMachine::next(Self::paused)
+                VcpuRunState::Paused
             }
             Ok(VcpuEvent::DumpCpuConfig) => {
                 self.kvm_vcpu
@@ -348,9 +371,9 @@ impl Vcpu {
                             .expect("vcpu channel unexpectedly closed");
                     });
 
-                StateMachine::next(Self::paused)
+                VcpuRunState::Paused
             }
-            Ok(VcpuEvent::Finish) => StateMachine::finish(),
+            Ok(VcpuEvent::Finish) => VcpuRunState::Finished,
             // Unhandled exit of the other end.
             Err(_) => {
                 // Move to 'exited' state.
@@ -362,7 +385,7 @@ impl Vcpu {
     // Transition to the exited state and finish on command.
     // Note that this function isn't called when the guest asks for a CPU
     // reset via the i8042 controller on x86.
-    fn exit(&mut self, exit_code: FcExitCode) -> StateMachine<Self> {
+    fn exit(&mut self, exit_code: FcExitCode) -> VcpuRunState {
         if let Err(err) = self.exit_evt.write(1) {
             METRICS.vcpu.failures.inc();
             error!("Failed signaling vcpu exit event: {}", err);
@@ -377,19 +400,13 @@ impl Vcpu {
                 break;
             }
         }
-        StateMachine::finish()
+        VcpuRunState::Finished
     }
 
     /// Runs the vCPU in KVM context and handles the kvm exit reason.
     ///
     /// Returns error or enum specifying whether emulation was handled or interrupted.
     pub fn run_emulation(&mut self) -> Result<VcpuEmulation, VcpuError> {
-        if self.kvm_vcpu.fd.get_kvm_run().immediate_exit == 1u8 {
-            warn!("Requested a vCPU run with immediate_exit enabled. The operation was skipped");
-            self.kvm_vcpu.fd.set_kvm_immediate_exit(0);
-            return Ok(VcpuEmulation::Interrupted);
-        }
-
         match self.kvm_vcpu.fd.run() {
             Err(ref err) if err.errno() == libc::EINTR => {
                 self.kvm_vcpu.fd.set_kvm_immediate_exit(0);
@@ -624,14 +641,28 @@ impl VcpuHandle {
 // Wait for the Vcpu thread to finish execution
 impl Drop for VcpuHandle {
     fn drop(&mut self) {
-        // We assume that by the time a VcpuHandle is dropped, other code has run to
-        // get the state machine loop to finish so the thread is ready to join.
-        // The strategy of avoiding more complex messaging protocols during the Drop
-        // helps avoid cycles which were preventing a truly clean shutdown.
-        //
-        // If the code hangs at this point, that means that a Finish event was not
-        // sent by Vmm.
-        self.vcpu_thread.take().unwrap().join().unwrap();
+        // The vCPU thread owns the response sender, so the channel disconnects
+        // once it exits. Wait for that disconnect (draining any stale responses)
+        // with a timeout rather than joining unconditionally, so a thread that
+        // never finished (e.g. a missed Finish event) fails fast instead of
+        // hanging teardown forever.
+        let thread = self.vcpu_thread.take().unwrap();
+        loop {
+            match self.response_receiver.recv_timeout(VCPU_JOIN_TIMEOUT) {
+                // Sender dropped: the thread has exited.
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    let name = thread.thread().name().unwrap_or("<unnamed>");
+                    panic!("Timed out waiting for vCPU thread '{name}' to exit")
+                }
+                // Unexpected: a response was still queued at teardown. Discard
+                // it and keep waiting for the thread to exit.
+                Ok(response) => {
+                    warn!("Discarding unexpected vCPU response during teardown: {response:?}");
+                }
+            }
+        }
+        thread.join().unwrap();
     }
 }
 
@@ -875,24 +906,24 @@ pub(crate) mod tests {
         let entry_point = EntryPoint {
             entry_addr: load_good_kernel(vm.guest_memory()),
             protocol: BootProtocol::LinuxBoot,
+            // `setup_header` is only a field of `EntryPoint` on x86_64.
+            #[cfg(target_arch = "x86_64")]
+            setup_header: None,
         };
 
         #[cfg(target_arch = "x86_64")]
         {
             use crate::cpu_config::x86_64::cpuid::Cpuid;
+            let cpuid = Cpuid::try_from(vm.kvm().supported_cpuid.clone()).unwrap();
+            let configured_cpuid = vcpu
+                .kvm_vcpu
+                .configure_cpuid(&cpuid, 1, false)
+                .expect("failed to configure vcpu CPUID");
             vcpu.kvm_vcpu
-                .configure(
-                    vm.guest_memory(),
-                    entry_point,
-                    &VcpuConfig {
-                        vcpu_count: 1,
-                        smt: false,
-                        cpu_config: CpuConfiguration {
-                            cpuid: Cpuid::try_from(vm.kvm().supported_cpuid.clone()).unwrap(),
-                            msrs: BTreeMap::new(),
-                        },
-                    },
-                )
+                .configure_msrs_for_boot(&BTreeMap::new(), &configured_cpuid)
+                .expect("failed to configure vcpu MSRs");
+            vcpu.kvm_vcpu
+                .configure_boot_state(vm.guest_memory(), entry_point)
                 .expect("failed to configure vcpu");
         }
 
@@ -996,17 +1027,48 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_immediate_exit_shortcircuits_execution() {
-        let (_, mut vcpu) = setup_vcpu(0x1000);
+    fn test_immediate_exit_completes_pending_mmio_load() {
+        use kvm_bindings::KVM_EXIT_MMIO;
 
+        #[cfg(target_arch = "aarch64")]
+        use crate::arch::aarch64::vcpu::tests::{
+            MMIO_LOAD_SIZE, read_mmio_load_regs, setup_mmio_load_vcpu,
+        };
+        #[cfg(target_arch = "x86_64")]
+        use crate::arch::x86_64::vcpu::tests::{
+            MMIO_LOAD_SIZE, read_mmio_load_regs, setup_mmio_load_vcpu,
+        };
+
+        let (_vm, mut vcpu) = setup_mmio_load_vcpu();
+
+        // No MMIO bus is attached, so Firecracker returns zero for the load.
+        assert_eq!(vcpu.run_emulation().unwrap(), VcpuEmulation::Handled);
+        assert_eq!(vcpu.kvm_vcpu.fd.get_kvm_run().exit_reason, KVM_EXIT_MMIO);
+        let (loaded, _, instruction_address) = read_mmio_load_regs(&vcpu);
+        assert_eq!(loaded, 0xa5);
+
+        // Complete the pending load without executing the following increment.
         vcpu.kvm_vcpu.fd.set_kvm_immediate_exit(1);
-        // Set a dummy value to be returned by the emulate call
-        let result = vcpu.run_emulation().expect("Failed to run emulation");
+        assert_eq!(vcpu.run_emulation().unwrap(), VcpuEmulation::Interrupted);
+        assert_eq!(vcpu.kvm_vcpu.fd.get_kvm_run().immediate_exit, 0);
+        let (loaded, marker, pc) = read_mmio_load_regs(&vcpu);
+        assert_eq!(loaded, 0, "MMIO load must complete");
         assert_eq!(
-            result,
-            VcpuEmulation::Interrupted,
-            "The Immediate Exit short-circuit should have prevented the execution of emulate"
+            pc,
+            instruction_address + MMIO_LOAD_SIZE,
+            "load must advance PC"
         );
+        assert_eq!(marker, 0, "next instruction must not execute");
+
+        // Resume at the increment and exit on the MMIO store.
+        assert_eq!(vcpu.run_emulation().unwrap(), VcpuEmulation::Handled);
+        assert_eq!(vcpu.kvm_vcpu.fd.get_kvm_run().exit_reason, KVM_EXIT_MMIO);
+        assert_eq!(read_mmio_load_regs(&vcpu).1, 1);
+    }
+
+    #[test]
+    fn test_resume_clears_immediate_exit() {
+        let (_, mut vcpu) = setup_vcpu(0x1000);
 
         let event_sender = vcpu.event_sender.take().expect("vCPU already started");
         let _ = event_sender.send(VcpuEvent::Resume);

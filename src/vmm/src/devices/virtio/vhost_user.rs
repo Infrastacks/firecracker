@@ -11,7 +11,7 @@ use std::sync::Arc;
 use vhost::vhost_user::message::*;
 use vhost::vhost_user::{Frontend, VhostUserFrontend};
 use vhost::{Error as VhostError, VhostBackend, VhostUserMemoryRegionInfo, VringConfigData};
-use vm_memory::{Address, GuestMemory, GuestMemoryError, GuestMemoryRegion};
+use vm_memory::{Address, GuestMemoryBackend, GuestMemoryError, GuestMemoryRegion};
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::devices::virtio::queue::Queue;
@@ -21,11 +21,11 @@ use crate::vstate::memory::GuestMemoryMmap;
 /// vhost-user error.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum VhostUserError {
-    /// Invalid available address
+    /// Invalid available address: {0}
     AvailAddress(GuestMemoryError),
     /// Failed to connect to UDS Unix stream: {0}
     Connect(#[from] std::io::Error),
-    /// Invalid descriptor table address
+    /// Invalid descriptor table address: {0}
     DescriptorTableAddress(GuestMemoryError),
     /// Get features failed: {0}
     VhostUserGetFeatures(VhostError),
@@ -51,9 +51,9 @@ pub enum VhostUserError {
     VhostUserSetVringKick(VhostError),
     /// Set vring enable failed: {0}
     VhostUserSetVringEnable(VhostError),
-    /// Failed to read vhost eventfd: No memory region found
-    VhostUserNoMemoryRegion,
-    /// Invalid used address
+    /// Guest memory is not a shared file mapping, so the backend cannot map it
+    VhostUserMemoryNotShareable,
+    /// Invalid used address: {0}
     UsedAddress(GuestMemoryError),
 }
 
@@ -189,7 +189,12 @@ impl VhostUserHandleBackend for Frontend {
     /// Set the memory map regions on the slave so it can translate the vring
     /// addresses. In the ancillary data there is an array of file descriptors
     fn set_mem_table(&self, regions: &[VhostUserMemoryRegionInfo]) -> Result<(), vhost::Error> {
-        <Frontend as VhostBackend>::set_mem_table(self, regions)
+        // vhost returns the bases of the back-end's mappings only after the
+        // front-end itself has entered the postcopy listening phase of live
+        // migration. Firecracker never does, so the result is always None
+        // regardless of what the back-end replies, and it is safe to ignore.
+        let _ = <Frontend as VhostBackend>::set_mem_table(self, regions)?;
+        Ok(())
     }
 
     /// Set the size of the queue.
@@ -368,12 +373,11 @@ impl<T: VhostUserHandleBackend> VhostUserHandleImpl<T> {
         let mut regions: Vec<VhostUserMemoryRegionInfo> = Vec::new();
 
         for region in mem.iter() {
-            let (mmap_handle, mmap_offset) = match region.file_offset() {
-                Some(_file_offset) => (_file_offset.file().as_raw_fd(), _file_offset.start()),
-                None => {
-                    return Err(VhostUserError::VhostUserNoMemoryRegion);
-                }
-            };
+            let file_offset = region
+                .file_offset()
+                .filter(|_| region.is_shared())
+                .ok_or(VhostUserError::VhostUserMemoryNotShareable)?;
+            let (mmap_handle, mmap_offset) = (file_offset.file().as_raw_fd(), file_offset.start());
 
             let vhost_user_net_reg = VhostUserMemoryRegionInfo {
                 guest_phys_addr: region.start_addr().raw_value(),
@@ -408,24 +412,24 @@ impl<T: VhostUserHandleBackend> VhostUserHandleImpl<T> {
         // at early stage.
         for (queue_index, queue, _) in queues.iter() {
             self.vu
-                .set_vring_num(*queue_index, queue.size)
+                .set_vring_num(*queue_index, queue.config.size)
                 .map_err(VhostUserError::VhostUserSetVringNum)?;
         }
 
         for (queue_index, queue, queue_evt) in queues.iter() {
             let config_data = VringConfigData {
-                queue_max_size: queue.max_size,
-                queue_size: queue.size,
+                queue_max_size: queue.config.max_size,
+                queue_size: queue.config.size,
                 flags: 0u32,
                 desc_table_addr: mem
-                    .get_host_address(queue.desc_table_address)
+                    .get_host_address(queue.config.desc_table_address)
                     .map_err(VhostUserError::DescriptorTableAddress)?
                     as u64,
                 used_ring_addr: mem
-                    .get_host_address(queue.used_ring_address)
+                    .get_host_address(queue.config.used_ring_address)
                     .map_err(VhostUserError::UsedAddress)? as u64,
                 avail_ring_addr: mem
-                    .get_host_address(queue.avail_ring_address)
+                    .get_host_address(queue.config.avail_ring_address)
                     .map_err(VhostUserError::AvailAddress)? as u64,
                 log_addr: None,
             };
@@ -478,15 +482,20 @@ pub(crate) mod tests {
     use crate::devices::virtio::test_utils::default_interrupt;
     use crate::test_utils::create_tmp_socket;
     use crate::vstate::memory;
-    use crate::vstate::memory::{GuestAddress, GuestRegionMmapExt};
+    use crate::vstate::memory::{FileOffset, GuestAddress, GuestRegionMmapExt};
 
-    pub(crate) fn create_mem(file: File, regions: &[(GuestAddress, usize)]) -> GuestMemoryMmap {
+    pub(crate) fn create_mem(
+        file: File,
+        regions: &[(GuestAddress, usize)],
+        flags: i32,
+    ) -> GuestMemoryMmap {
         GuestMemoryMmap::from_regions(
-            memory::create(
-                regions.iter().copied(),
-                libc::MAP_PRIVATE,
-                Some(file),
+            memory::memory_regions_from_ranges_file_backed(
+                regions,
+                flags,
+                FileOffset::new(file, 0),
                 false,
+                libc::MADV_NORMAL,
             )
             .unwrap()
             .into_iter()
@@ -760,6 +769,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_update_mem_table_rejects_unshareable_memory() {
+        struct NoBackend;
+        impl VhostUserHandleBackend for NoBackend {}
+
+        let vuh = VhostUserHandleImpl {
+            vu: NoBackend,
+            socket_path: "".to_string(),
+        };
+        let region_size = 0x10000;
+        let regions = [(GuestAddress(0), region_size)];
+
+        // Anonymous memory has no file to hand over.
+        let anon = crate::test_utils::single_region_mem(region_size);
+        assert!(matches!(
+            vuh.update_mem_table(&anon),
+            Err(VhostUserError::VhostUserMemoryNotShareable)
+        ));
+
+        // A private file mapping has one, but is not shareable.
+        let file = TempFile::new().unwrap().into_file();
+        file.set_len(region_size as u64).unwrap();
+        let private = create_mem(file, &regions, libc::MAP_PRIVATE);
+        assert!(matches!(
+            vuh.update_mem_table(&private),
+            Err(VhostUserError::VhostUserMemoryNotShareable)
+        ));
+    }
+
+    #[test]
     fn test_update_mem_table() {
         struct MockFrontend {
             regions: std::cell::UnsafeCell<Vec<VhostUserMemoryRegionInfo>>,
@@ -791,7 +829,7 @@ pub(crate) mod tests {
             (GuestAddress(0x10000), region_size),
         ];
 
-        let guest_memory = create_mem(file, &regions);
+        let guest_memory = create_mem(file, &regions, libc::MAP_SHARED);
 
         vuh.update_mem_table(&guest_memory).unwrap();
 
@@ -905,11 +943,11 @@ pub(crate) mod tests {
         file.set_len(region_size as u64).unwrap();
         let regions = vec![(GuestAddress(0x0), region_size)];
 
-        let guest_memory = create_mem(file, &regions);
+        let guest_memory = create_mem(file, &regions, libc::MAP_SHARED);
 
         let mut queue = Queue::new(128);
-        queue.ready = true;
-        queue.size = queue.max_size;
+        queue.config.ready = true;
+        queue.config.size = queue.config.max_size;
         queue.initialize(&guest_memory).unwrap();
 
         let event_fd = EventFd::new(0).unwrap();
@@ -930,13 +968,13 @@ pub(crate) mod tests {
                 queue_size: 128,
                 flags: 0,
                 desc_table_addr: guest_memory
-                    .get_host_address(queue.desc_table_address)
+                    .get_host_address(queue.config.desc_table_address)
                     .unwrap() as u64,
                 used_ring_addr: guest_memory
-                    .get_host_address(queue.used_ring_address)
+                    .get_host_address(queue.config.used_ring_address)
                     .unwrap() as u64,
                 avail_ring_addr: guest_memory
-                    .get_host_address(queue.avail_ring_address)
+                    .get_host_address(queue.config.avail_ring_address)
                     .unwrap() as u64,
                 log_addr: None,
             },

@@ -5,6 +5,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the THIRD-PARTY file.
 
+use std::collections::HashSet;
 use std::fmt::{Debug, Write};
 use std::mem::offset_of;
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use crate::arch::aarch64::kvm::OptionalCapabilities;
 use crate::arch::aarch64::regs::{Aarch64RegisterVec, KVM_REG_ARM64_SVE_VLS};
 use crate::cpu_config::aarch64::custom_cpu_template::VcpuFeatures;
 use crate::cpu_config::templates::CpuConfiguration;
-use crate::logger::{IncMetric, METRICS, error};
+use crate::logger::{IncMetric, METRICS, error, info, warn};
 use crate::vcpu::{VcpuConfig, VcpuError};
 use crate::vstate::bus::Bus;
 use crate::vstate::memory::{Address, GuestMemoryMmap};
@@ -117,6 +118,9 @@ pub struct KvmVcpu {
     kvi: kvm_vcpu_init,
     /// IPA of steal_time region
     pub pvtime_ipa: Option<GuestAddress>,
+    /// Register IDs to save, in snapshot order, and feature ID register values to preserve. Set
+    /// when the vCPU is restored from a snapshot.
+    pinned_regs: Option<Aarch64RegisterVec>,
 }
 
 /// Vcpu peripherals
@@ -151,6 +155,7 @@ impl KvmVcpu {
             peripherals: Default::default(),
             kvi,
             pvtime_ipa: None,
+            pinned_regs: None,
         })
     }
 
@@ -229,14 +234,58 @@ impl KvmVcpu {
         Ok(kvi)
     }
 
+    /// Pins subsequent snapshots to the register IDs and feature ID values in `state`.
+    fn pin_saved_registers(&mut self, state: &VcpuState) {
+        self.pinned_regs = Some(state.regs.clone());
+        if self.index != 0 {
+            return;
+        }
+        match self.get_all_registers_ids() {
+            Ok(mut omitted_ids) => {
+                let pinned_ids: HashSet<_> = state.regs.iter().map(|reg| reg.id).collect();
+                omitted_ids.retain(|id| !pinned_ids.contains(id));
+                if !omitted_ids.is_empty() {
+                    info!(
+                        "Snapshot omits {} vCPU registers that KVM reports on this host (hex): \
+                         {omitted_ids:x?}",
+                        omitted_ids.len()
+                    );
+                }
+            }
+            // The pin does not depend on KVM's list, so this only costs the log line.
+            Err(err) => {
+                warn!("Cannot list the vCPU registers that KVM reports on this host: {err}");
+            }
+        }
+
+        // Log the feature ID registers whose snapshot value differs from the one KVM reports.
+        // The pin does not depend on KVM's values, so failing to read one only costs the log.
+        for reg in state.regs.iter().filter(|reg| is_feature_id_reg(reg.id)) {
+            let mut live = [0_u8; 8];
+            if let Err(err) = self.fd.get_one_reg(reg.id, &mut live) {
+                let err = VcpuArchError::GetOneReg(reg.id, err);
+                warn!("Cannot compare the snapshot's ID register values with the host's: {err}");
+                return;
+            }
+            if reg.as_slice() != live.as_slice() {
+                info!(
+                    "Keeping the loaded snapshot's value {} of ID register {:#x}; the host \
+                     kernel reports {:#018x}",
+                    reg.value_str(),
+                    reg.id,
+                    u64::from_le_bytes(live)
+                );
+            }
+        }
+    }
+
     /// Save the KVM internal state.
     pub fn save_state(&self) -> Result<VcpuState, KvmVcpuError> {
         let mut state = VcpuState {
             mp_state: self.get_mpstate().map_err(KvmVcpuError::SaveState)?,
+            regs: self.save_registers().map_err(KvmVcpuError::SaveState)?,
             ..Default::default()
         };
-        self.get_all_registers(&mut state.regs)
-            .map_err(KvmVcpuError::SaveState)?;
         state.mpidr = self.get_mpidr().map_err(KvmVcpuError::SaveState)?;
 
         state.kvi = self.kvi;
@@ -288,6 +337,7 @@ impl KvmVcpu {
                 .map_err(KvmVcpuError::RestoreState)?;
         }
 
+        self.pin_saved_registers(state);
         Ok(())
     }
 
@@ -401,6 +451,27 @@ impl KvmVcpu {
     /// * `regs` - Input/Output vector of registers.
     pub fn get_all_registers(&self, state: &mut Aarch64RegisterVec) -> Result<(), VcpuArchError> {
         get_registers(&self.fd, &self.get_all_registers_ids()?, state)
+    }
+
+    /// Returns the registers to save in a snapshot. A booted vCPU saves all the registers KVM
+    /// lists. A restored vCPU saves the registers of its snapshot, in the same order: feature ID
+    /// registers keep their snapshot value and the other registers are read from KVM.
+    fn save_registers(&self) -> Result<Aarch64RegisterVec, VcpuArchError> {
+        let Some(pinned_regs) = &self.pinned_regs else {
+            let mut regs = Aarch64RegisterVec::default();
+            self.get_all_registers(&mut regs)?;
+            return Ok(regs);
+        };
+        let mut regs = pinned_regs.clone();
+        // Feature ID registers are read-only to the guest. When Firecracker restores one, KVM
+        // may accept the snapshot value but return a normalized value on readback. Keep the
+        // original: the source kernel may reject the normalized value on a return migration.
+        for mut reg in regs.iter_mut().filter(|reg| !is_feature_id_reg(reg.id)) {
+            self.fd
+                .get_one_reg(reg.id, reg.as_mut_slice())
+                .map_err(|err| VcpuArchError::GetOneReg(reg.id, err))?;
+        }
+        Ok(regs)
     }
 
     /// Returns all registers ids, including core and system
@@ -546,7 +617,7 @@ impl Debug for VcpuState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::undocumented_unsafe_blocks)]
     use std::os::unix::io::AsRawFd;
 
@@ -561,10 +632,48 @@ mod tests {
     use crate::cpu_config::templates::RegisterValueFilter;
     use crate::test_utils::arch_mem;
     use crate::vcpu::VcpuConfig;
+    use crate::vstate::memory::Bytes;
+    use crate::vstate::vcpu::tests::setup_vcpu as setup_shared_vcpu;
     use crate::vstate::vm::tests::setup_vm_with_memory;
 
+    /// Size in bytes of the guest's MMIO load.
+    pub(crate) const MMIO_LOAD_SIZE: u64 = 4;
+
+    /// Builds a guest that loads an MMIO byte, increments a marker, then writes to MMIO.
+    /// The guest runs at EL1 with the MMU off.
+    pub(crate) fn setup_mmio_load_vcpu() -> (KvmVm, crate::vstate::vcpu::Vcpu) {
+        let code: &[u8] = &[
+            0x00, 0x00, 0x88, 0xd2, // mov x0, #0x4000 (just outside RAM)
+            0xa1, 0x14, 0x80, 0xd2, // mov x1, #0xa5
+            0x02, 0x00, 0x80, 0xd2, // mov x2, #0
+            0x01, 0x00, 0x40, 0x39, // ldrb w1, [x0]
+            0x42, 0x04, 0x00, 0x91, // add x2, x2, #1
+            0x01, 0x00, 0x00, 0x39, // strb w1, [x0]
+        ];
+        let (vm, vcpu) = setup_shared_vcpu(0x4000);
+        let entry_addr = GuestAddress(0x1000);
+        vm.guest_memory().write_slice(code, entry_addr).unwrap();
+        vcpu.kvm_vcpu
+            .fd
+            .set_one_reg(PC, &entry_addr.0.to_le_bytes())
+            .unwrap();
+        (vm, vcpu)
+    }
+
+    /// Returns (loaded byte, marker, PC) from x1, x2 and PC.
+    pub(crate) fn read_mmio_load_regs(vcpu: &crate::vstate::vcpu::Vcpu) -> (u64, u64, u64) {
+        let x =
+            |n: usize| arm64_core_reg_id!(KVM_REG_SIZE_U64, offset_of!(user_pt_regs, regs) + n * 8);
+        let [loaded, marker, pc] = [x(1), x(2), PC].map(|id| {
+            let mut value = [0u8; 8];
+            vcpu.kvm_vcpu.fd.get_one_reg(id, &mut value).unwrap();
+            u64::from_le_bytes(value)
+        });
+        (loaded, marker, pc)
+    }
+
     fn setup_vcpu(mem_size: usize) -> (KvmVm, KvmVcpu) {
-        let (mut vm, mut vcpu) = setup_vcpu_no_init(mem_size);
+        let (vm, mut vcpu) = setup_vcpu_no_init(mem_size);
         vcpu.init(&[]).unwrap();
         vm.setup_irqchip(1).unwrap();
         (vm, vcpu)
@@ -575,6 +684,36 @@ mod tests {
         let vcpu = KvmVcpu::new(0, &vm).unwrap();
 
         (vm, vcpu)
+    }
+
+    #[test]
+    fn test_writable_imp_id_regs() {
+        // MIDR_EL1: op0=3, op1=0, CRn=0, CRm=0, op2=0.
+        const MIDR_EL1: u64 = 0x6030_0000_0013_c000;
+        // An arbitrary valid MIDR value (implementer Arm, part Neoverse N1).
+        const FAKE_MIDR: u64 = 0x410f_d0c0;
+
+        // `KvmVm::new` enables KVM_CAP_ARM_WRITABLE_IMP_ID_REGS when the host
+        // kernel offers it, before any vCPU is created.
+        let vm = setup_vm_with_memory(0x1000);
+        if vm
+            .fd()
+            .check_extension_raw(u64::from(kvm_bindings::KVM_CAP_ARM_WRITABLE_IMP_ID_REGS))
+            != 1
+        {
+            // Host kernel predates writable implementation ID registers
+            // (Linux 6.15); there is nothing further to verify.
+            return;
+        }
+        let mut vcpu = KvmVcpu::new(0, &vm).unwrap();
+        vcpu.init(&[]).unwrap();
+
+        let mut val = [0u8; 8];
+        vcpu.fd
+            .set_one_reg(MIDR_EL1, &FAKE_MIDR.to_le_bytes())
+            .unwrap();
+        vcpu.fd.get_one_reg(MIDR_EL1, &mut val).unwrap();
+        assert_eq!(u64::from_le_bytes(val), FAKE_MIDR);
     }
 
     #[test]
@@ -647,7 +786,7 @@ mod tests {
 
     #[test]
     fn test_init_vcpu() {
-        let mut vm = setup_vm_with_memory(0x1000);
+        let vm = setup_vm_with_memory(0x1000);
         let mut vcpu = KvmVcpu::new(0, &vm).unwrap();
         vm.setup_irqchip(1).unwrap();
 
@@ -666,7 +805,7 @@ mod tests {
 
     #[test]
     fn test_pmu_v3_feature_invalid() {
-        let mut vm = setup_vm_with_memory(0x1000);
+        let vm = setup_vm_with_memory(0x1000);
         let mut vcpu = KvmVcpu::new(0, &vm).unwrap();
         vm.setup_irqchip(1).unwrap();
 
@@ -686,7 +825,7 @@ mod tests {
 
     #[test]
     fn test_vcpu_save_restore_state() {
-        let mut vm = setup_vm_with_memory(0x1000);
+        let vm = setup_vm_with_memory(0x1000);
         let mut vcpu = KvmVcpu::new(0, &vm).unwrap();
         vm.setup_irqchip(1).unwrap();
 
@@ -725,12 +864,94 @@ mod tests {
     }
 
     #[test]
+    fn test_vcpu_save_restore_pinned_register_ids() {
+        let (vm, mut vcpu) = setup_vcpu(0x10000);
+        let vcpu_config = VcpuConfig {
+            vcpu_count: 1,
+            smt: false,
+            cpu_config: CpuConfiguration::default(),
+        };
+        vcpu.configure(
+            vm.guest_memory(),
+            EntryPoint {
+                entry_addr: GuestAddress(crate::arch::get_kernel_start()),
+                protocol: BootProtocol::LinuxBoot,
+            },
+            &vcpu_config,
+            &vm.kvm().optional_capabilities(),
+        )
+        .unwrap();
+        let mut snapshot_state = vcpu.save_state().unwrap();
+        let host_regs = std::mem::take(&mut snapshot_state.regs);
+        let mut filtered_host_ids = Vec::new();
+        let mut tcr = None;
+        for reg in host_regs.iter().filter(|reg| reg.id != TTBR1_EL1) {
+            filtered_host_ids.push(reg.id);
+            if reg.id == TCR_EL1 {
+                tcr = Some(reg);
+            } else {
+                snapshot_state.regs.push(reg);
+            }
+        }
+        // TCR_EL1 is a plain EL1 system register, so its restore order does not matter.
+        snapshot_state.regs.push(tcr.unwrap());
+        let snapshot_ids: Vec<_> = snapshot_state.regs.iter().map(|reg| reg.id).collect();
+        assert_ne!(snapshot_ids, filtered_host_ids);
+
+        let (restored_vm, mut restored_vcpu) = setup_vcpu_no_init(0x10000);
+        restored_vm.setup_irqchip(1).unwrap();
+        restored_vcpu.restore_state(&snapshot_state).unwrap();
+        let restored_state = restored_vcpu.save_state().unwrap();
+        let saved_ids: Vec<_> = restored_state.regs.iter().map(|reg| reg.id).collect();
+        assert_eq!(saved_ids, snapshot_ids);
+    }
+
+    #[test]
+    fn test_vcpu_pinned_registers_keep_feature_id_values() {
+        let (_vm, vcpu) = setup_vcpu(0x10000);
+        let state = vcpu.save_state().unwrap();
+        let (restored_vm, mut restored_vcpu) = setup_vcpu_no_init(0x10000);
+        restored_vm.setup_irqchip(1).unwrap();
+        restored_vcpu.restore_state(&state).unwrap();
+
+        let mut snapshot_state = state.clone();
+        for id in [ID_AA64PFR0_EL1, TCR_EL1] {
+            let mut reg = snapshot_state
+                .regs
+                .iter_mut()
+                .find(|reg| reg.id == id)
+                .unwrap();
+            reg.set_value::<u64, 8>(reg.value::<u64, 8>() ^ 1);
+        }
+        // The changed values are only pinned; neither is written into KVM.
+        restored_vcpu.pin_saved_registers(&snapshot_state);
+        let pinned_state = restored_vcpu.save_state().unwrap();
+        let value = |state: &VcpuState, id| {
+            state
+                .regs
+                .iter()
+                .find(|reg| reg.id == id)
+                .unwrap()
+                .value::<u64, 8>()
+        };
+        assert_eq!(
+            value(&pinned_state, ID_AA64PFR0_EL1),
+            value(&snapshot_state, ID_AA64PFR0_EL1)
+        );
+        assert_eq!(value(&pinned_state, TCR_EL1), value(&state, TCR_EL1));
+        assert_ne!(
+            value(&pinned_state, TCR_EL1),
+            value(&snapshot_state, TCR_EL1)
+        );
+    }
+
+    #[test]
     fn test_dump_cpu_config_before_init() {
         // Test `dump_cpu_config()` before `KVM_VCPU_INIT`.
         //
         // This should fail with ENOEXEC.
         // https://elixir.bootlin.com/linux/v5.10.176/source/arch/arm64/kvm/arm.c#L1165
-        let mut vm = setup_vm_with_memory(0x1000);
+        let vm = setup_vm_with_memory(0x1000);
         let vcpu = KvmVcpu::new(0, &vm).unwrap();
         vm.setup_irqchip(1).unwrap();
 
@@ -740,7 +961,7 @@ mod tests {
     #[test]
     fn test_dump_cpu_config_after_init() {
         // Test `dump_cpu_config()` after `KVM_VCPU_INIT`.
-        let mut vm = setup_vm_with_memory(0x1000);
+        let vm = setup_vm_with_memory(0x1000);
         let mut vcpu = KvmVcpu::new(0, &vm).unwrap();
         vm.setup_irqchip(1).unwrap();
         vcpu.init(&[]).unwrap();

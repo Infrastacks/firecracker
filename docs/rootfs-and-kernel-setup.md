@@ -4,8 +4,24 @@
 
 ### Manual compilation
 
-Currently, Firecracker supports uncompressed ELF kernel images on x86_64 while
-on aarch64 it supports PE formatted images.
+Currently, on x86_64 Firecracker supports uncompressed ELF (`vmlinux`) kernel
+images as well as `bzImage` images, while on aarch64 it supports PE formatted
+(`Image`) images. On x86_64 the image format is detected automatically.
+
+> [!NOTE]
+>
+> On x86_64, `bzImage` support is provided for compatibility; `vmlinux` is
+> recommended. A `bzImage` is compressed and is decompressed by the guest at
+> boot, which costs additional boot time and guest memory (and therefore host
+> memory) compared to booting the equivalent uncompressed `vmlinux`.
+>
+> A [Nitro Sandbox](nitro-sandboxes/README.md) is the exception: it boots
+> through UEFI, so on x86_64 it requires an EFI-stub `bzImage` and cannot boot a
+> `vmlinux`. See its
+> [guest kernel requirements](nitro-sandboxes/getting-started.md#guest-kernel).
+
+On x86_64, an ELF `vmlinux` built with `CONFIG_PVH=y` is booted in
+[PVH direct boot mode](pvh.md) instead of the Linux boot protocol.
 
 Here's a quick step-by-step guide to building your own kernel that Firecracker
 can boot:
@@ -49,6 +65,9 @@ can boot:
    fi
    ```
 
+   On x86_64 you can alternatively build a `bzImage` (`make bzImage`), which
+   Firecracker also supports; it is produced under `./arch/x86/boot/bzImage`.
+
 1. Upon a successful build, you can find the kernel image under `./vmlinux` (for
    x86) or `./arch/arm64/boot/Image` (for aarch64).
 
@@ -87,6 +106,9 @@ A rootfs image is just a file system image, that hosts at least an init system.
 For instance, our getting started guide uses an ext4 filesystem image. Note
 that, whichever file system you choose to use, support for it will have to be
 compiled into the kernel, so it can be mounted at boot time.
+
+Alternatively, Firecracker can boot the guest from an initrd instead of a root
+block device; see [Creating and using an initrd](initrd.md).
 
 In order to obtain an ext4 image that you can use with Firecracker, you have the
 following options:

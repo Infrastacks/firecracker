@@ -39,6 +39,21 @@ const CONNECTION_RTO_COUNT_MAX: u16 = 15;
 // since it effectively limits the size of the keys (URIs) we're willing to use.
 const RCV_BUF_MAX_SIZE: u32 = 2500;
 
+const _: () = assert!(RCV_BUF_MAX_SIZE <= MAX_WINDOW_SIZE);
+
+// What the endpoint does with the bytes it receives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    // Requests are parsed and answered.
+    Open,
+    // A request could not be parsed, so there is no telling where the next one starts. Received
+    // bytes are discarded, the connection is closed once the error response has been
+    // acknowledged, and it is reset if more bytes arrive after our FIN.
+    Rejected,
+    // The connection is resetting. Incoming segments are ignored.
+    Stopped,
+}
+
 // Represents the local endpoint of a HTTP over TCP connection which carries GET requests
 // to the MMDS.
 #[derive(Debug)]
@@ -50,10 +65,9 @@ pub struct Endpoint {
     receive_buf_left: usize,
     // This is filled with the HTTP response bytes after we parse a request and generate the reply.
     response_buf: Vec<u8>,
-    // Initial response sequence, used to track if the entire `response_buf` was sent.
+    // The sequence number of the first byte of `response_buf`, used to track if the entire
+    // `response_buf` was acknowledged.
     initial_response_seq: Wrapping<u32>,
-    // Represents the sequence number associated with the first byte from response_buf.
-    response_seq: Wrapping<u32>,
     // The TCP connection that does all the receiving/sending work.
     connection: Connection,
     // Timestamp (in cycles) associated with the most recent reception of a segment.
@@ -61,9 +75,8 @@ pub struct Endpoint {
     // These many time units have to pass since receiving the last segment to make the current
     // Endpoint evictable.
     eviction_threshold: u64,
-    // We ignore incoming segments when this is set, and that happens when we decide to reset
-    // the connection (or it decides to reset itself).
-    stop_receiving: bool,
+    // Decides what happens to the bytes we receive.
+    state: State,
 }
 
 // The "contract" for the Endpoint (if it implemented a trait or something) is something along
@@ -90,20 +103,12 @@ impl Endpoint {
     ///   unit.
     /// - `connection_rto_count_max`: How many consecutive timeout-based retransmission may occur
     ///   before the connection resets itself.
-    /// ## Panics:
-    /// - `assert!(RCV_BUF_MAX_SIZE <= MAX_WINDOW_SIZE as usize);`
     pub fn new<T: NetworkBytes + Debug>(
         segment: &TcpSegment<T>,
         eviction_threshold: NonZeroU64,
         connection_rto_period: NonZeroU64,
         connection_rto_count_max: NonZeroU16,
     ) -> Result<Self, PassiveOpenError> {
-        // This simplifies things, and is a very reasonable assumption.
-        #[allow(clippy::assertions_on_constants)]
-        {
-            assert!(RCV_BUF_MAX_SIZE <= MAX_WINDOW_SIZE);
-        }
-
         let connection = Connection::passive_open(
             segment,
             RCV_BUF_MAX_SIZE,
@@ -115,12 +120,11 @@ impl Endpoint {
             receive_buf: [0u8; RCV_BUF_MAX_SIZE as usize],
             receive_buf_left: 0,
             response_buf: Vec::new(),
-            response_seq: connection.first_not_sent(),
             initial_response_seq: connection.first_not_sent(),
             connection,
             last_segment_received_timestamp: timestamp_cycles(),
             eviction_threshold: eviction_threshold.get(),
-            stop_receiving: false,
+            state: State::Open,
         })
     }
 
@@ -141,7 +145,7 @@ impl Endpoint {
         s: &TcpSegment<T>,
         callback: F,
     ) {
-        if self.stop_receiving {
+        if self.state == State::Stopped {
             return;
         }
 
@@ -168,7 +172,7 @@ impl Endpoint {
         if !status.is_empty() {
             METRICS.mmds.rx_accepted_unusual.inc();
             if status.intersects(RecvStatusFlags::CONN_RESETTING) {
-                self.stop_receiving = true;
+                self.state = State::Stopped;
                 return;
             }
         }
@@ -189,72 +193,86 @@ impl Endpoint {
             // stored in self.response_buf).
 
             // It seems we just received the last ACK we were waiting for, so the entire
-            // response has been successfully received. Set the new response_seq and clear
-            // the response_buf.
-            self.response_seq = self.connection.highest_ack_received();
-            self.initial_response_seq = self.response_seq;
+            // response has been successfully received. Set where the next response starts and
+            // clear the response_buf.
+            self.initial_response_seq = self.connection.highest_ack_received();
             self.response_buf.clear();
         }
 
-        if self.response_buf.is_empty() {
-            // There's no pending response currently, so we're back to waiting for a request to be
-            // available in self.receive_buf.
+        match self.state {
+            State::Open => {
+                if self.response_buf.is_empty() {
+                    // There's no pending response currently, so we're back to waiting for a request
+                    // to be available in self.receive_buf.
+                    match parse_next_request(&self.receive_buf[..self.receive_buf_left], callback) {
+                        Ok(None) => {}
+                        Ok(Some((len, response))) => {
+                            self.queue_response(&response);
+                            self.consume_request(len);
+                        }
+                        Err(err) => {
+                            self.queue_response(&error_response(err));
+                            self.discard_received();
+                            self.state = State::Rejected;
+                        }
+                    }
 
-            // The following is some ugly but workable code that attempts to find the end of an
-            // HTTP 1.x request in receive_buf. We need to do this for now because
-            // parse_request_bytes() expects the entire request contents as parameter.
-            if self.receive_buf_left > 2 {
-                let b = self.receive_buf.as_mut();
-                for i in 0..self.receive_buf_left - 1 {
-                    // We're basically looking for a double new line, which can only appear at the
-                    // end of a valid request.
-                    if b[i] == b'\n' {
-                        let end = if b[i + 1] == b'\n' {
-                            i + 2
-                        } else if i + 3 <= self.receive_buf_left && &b[i + 1..i + 3] == b"\r\n" {
-                            i + 3
-                        } else {
-                            continue;
-                        };
-
-                        // We found a potential request, let's parse it.
-                        let response = parse_request_bytes(&b[..end], callback);
-
-                        // The unwrap is safe because a Vec will allocate more space until all the
-                        // writes succeed.
-                        response.write_all(&mut self.response_buf).unwrap();
-
-                        // Sanity check because the current logic operates under this assumption.
-                        assert!(self.response_buf.len() < u32::MAX as usize);
-
-                        // We have to remove the bytes up to end from receive_buf, by shifting the
-                        // others to the beginning of the buffer, and updating receive_buf_left.
-                        // Also, advance the rwnd edge of the inner connection.
-                        b.copy_within(end.., 0);
-                        self.receive_buf_left -= end;
-                        // Safe to unwrap because we assert that the response buffer is small
-                        // enough.
-                        self.connection
-                            .advance_local_rwnd_edge(u32::try_from(end).unwrap());
-                        break;
+                    if self.receive_buf_left == self.receive_buf.len() {
+                        // If we get here the buffer is full, but we still couldn't identify the end
+                        // of a request, so we reset because we are over the maximum request size.
+                        self.connection.reset();
+                        self.state = State::Stopped;
+                        return;
                     }
                 }
             }
-
-            if self.receive_buf_left == self.receive_buf.len() {
-                // If we get here the buffer is full, but we still couldn't identify the end of a
-                // request, so we reset because we are over the maximum request size.
-                self.connection.reset();
-                self.stop_receiving = true;
-                return;
+            // These bytes may be the body of the request we could not parse. They must never be
+            // parsed as a request of their own. Our FIN only goes out once the error response has
+            // been acknowledged, so bytes arriving after it are reset rather than drained
+            // indefinitely (RFC 9112, Section 9.6).
+            State::Rejected => {
+                if value.is_some() && self.connection.fin_sent() {
+                    self.connection.reset();
+                    self.state = State::Stopped;
+                    return;
+                }
+                self.discard_received();
             }
+            State::Stopped => unreachable!(), // Returned early above.
         }
 
-        // We close the connection after receiving a FIN, and making sure there are no more
-        // responses to send.
-        if self.connection.fin_received() && self.response_buf.is_empty() {
+        // We close the connection after receiving a FIN or rejecting a request, once there are no
+        // more responses to send.
+        if self.response_buf.is_empty()
+            && (self.connection.fin_received() || self.state == State::Rejected)
+        {
             self.connection.close();
         }
+    }
+
+    // Serializes `response` into response_buf, which becomes the pending response.
+    fn queue_response(&mut self, response: &Response) {
+        // The unwrap is safe because a Vec will allocate more space until all the writes succeed.
+        response.write_all(&mut self.response_buf).unwrap();
+
+        // Sanity check because the current logic operates under this assumption.
+        assert!(self.response_buf.len() < u32::MAX as usize);
+    }
+
+    // Removes the first `len` bytes from receive_buf by shifting the others to the beginning of
+    // the buffer, and advances the rwnd edge of the inner connection accordingly.
+    fn consume_request(&mut self, len: usize) {
+        self.receive_buf.copy_within(len..self.receive_buf_left, 0);
+        self.receive_buf_left -= len;
+        // Safe to unwrap because len is bounded by RCV_BUF_MAX_SIZE.
+        self.connection
+            .advance_local_rwnd_edge(u32::try_from(len).unwrap());
+    }
+
+    // Drops everything in receive_buf. The receive window is advanced like for a consumed request,
+    // so the client is never stuck on a zero window while it finishes sending.
+    fn discard_received(&mut self) {
+        self.consume_request(self.receive_buf_left);
     }
 
     pub fn write_next_segment<'a>(
@@ -262,12 +280,13 @@ impl Endpoint {
         buf: &'a mut [u8],
         mss_reserved: u16,
     ) -> Option<Incomplete<TcpSegment<'a, &'a mut [u8]>>> {
+        // The response from its oldest unacknowledged byte: the connection picks the next segment
+        // within it, new data or, after a duplicate ACK or a timeout, a retransmission. The guest
+        // never acknowledges past the response while it is pending, so the slice always exists.
+        let unacked = self.connection.highest_ack_received();
         let tcp_payload_src = if !self.response_buf.is_empty() {
-            let offset = self.response_seq - self.initial_response_seq;
-            Some((
-                self.response_buf.split_at(offset.0 as usize).1,
-                self.response_seq,
-            ))
+            let acked = (unacked - self.initial_response_seq).0 as usize;
+            self.response_buf.get(acked..).map(|src| (src, unacked))
         } else {
             None
         };
@@ -278,9 +297,7 @@ impl Endpoint {
             tcp_payload_src,
             timestamp_cycles(),
         ) {
-            Ok(write_result) => write_result.inspect(|segment| {
-                self.response_seq += Wrapping(u32::from(segment.inner().payload_len()));
-            }),
+            Ok(write_result) => write_result,
             Err(_) => {
                 METRICS.mmds.tx_errors.inc();
                 None
@@ -325,39 +342,141 @@ fn build_response(status_code: StatusCode, body: Body) -> Response {
     response
 }
 
+/// Reads one CRLF-terminated line. Returns `Ok(None)` while the terminator has not arrived, and
+/// an error for a bare CR or LF. On success, returns the line without its CRLF and advances
+/// `input` past the terminator.
+fn read_crlf_line<'a>(input: &mut &'a [u8]) -> Result<Option<&'a [u8]>, RequestError> {
+    let buf = *input;
+
+    // This closure takes a line without a terminating CRLF. Therefore, any matches for CR or LF
+    // represent invalid lines.
+    let contains_invalid_terminator = |line: &[u8]| line.iter().any(|&b| b == b'\r' || b == b'\n');
+
+    match buf.windows(2).position(|w| w == b"\r\n") {
+        Some(end) => {
+            let line = &buf[..end];
+            if contains_invalid_terminator(line) {
+                return Err(RequestError::InvalidRequest);
+            }
+            *input = &buf[end + 2..];
+            Ok(Some(line))
+        }
+        None => {
+            // No CRLF has arrived yet. The last byte may be a CR whose following LF has yet to
+            // arrive. Strip a trailing CR and check that there are no other contained CR or LF
+            // characters, as they would be invalid.
+            let partial = buf.strip_suffix(b"\r").unwrap_or(buf);
+            if contains_invalid_terminator(partial) {
+                return Err(RequestError::InvalidRequest);
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Finds the end of the HTTP request at the start of `buf`. Request bodies are not supported, so
+/// the request ends with the first empty line. `Ok(None)` means that more bytes are needed.
+///
+/// Lines must end with CRLF. A lone CR or LF is invalid: other HTTP implementations may end a line
+/// there, while micro_http does not, so the two would disagree on which headers the request has.
+/// Headers must be valid for a bodyless MMDS request; see `is_valid_mmds_header`.
+fn frame_request(buf: &[u8]) -> Result<Option<usize>, RequestError> {
+    let mut remaining_input = buf;
+    let Some(_request_line) = read_crlf_line(&mut remaining_input)? else {
+        return Ok(None);
+    };
+    let mut seen_content_length = false;
+    while let Some(line) = read_crlf_line(&mut remaining_input)? {
+        if line.is_empty() {
+            return Ok(Some(buf.len() - remaining_input.len()));
+        }
+        if !is_valid_mmds_header(line, &mut seen_content_length) {
+            return Err(RequestError::InvalidRequest);
+        }
+    }
+    Ok(None)
+}
+
+/// Checks whether one header line is valid for a bodyless MMDS request.
+///
+/// micro_http keeps the last of several `Content-Length` headers, ignores `Transfer-Encoding`
+/// values it does not support, and trims Unicode whitespace from header names, so it may see no
+/// body where an intermediary does. Accept at most one `Content-Length`, which must be `0`, no
+/// `Transfer-Encoding`, and only header names made of RFC 9110 token characters.
+fn is_valid_mmds_header(line: &[u8], seen_content_length: &mut bool) -> bool {
+    let Some(colon) = line.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    let name = &line[..colon];
+    if name.is_empty() || !name.iter().all(|&b| is_token_char(b)) {
+        return false;
+    }
+    if name.eq_ignore_ascii_case(b"transfer-encoding") {
+        return false;
+    }
+    if name.eq_ignore_ascii_case(b"content-length") {
+        if *seen_content_length || line[colon + 1..].trim_ascii() != b"0" {
+            return false;
+        }
+        *seen_content_length = true;
+    }
+    true
+}
+
+/// `tchar` from RFC 9110, section 5.6.2.
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+/// Parses the request at the start of `buf`, once all of it has arrived, and builds its response
+/// with `callback`. Returns the length of the request and the response, `Ok(None)` if more bytes
+/// are needed, or the error if the request cannot be framed or parsed.
+fn parse_next_request<F: FnOnce(Request) -> Response>(
+    buf: &[u8],
+    callback: F,
+) -> Result<Option<(usize, Response)>, RequestError> {
+    let Some(len) = frame_request(buf)? else {
+        return Ok(None);
+    };
+    let response = parse_request_bytes(&buf[..len], callback)?;
+    Ok(Some((len, response)))
+}
 /// Parses the request bytes and builds a `micro_http::Response` by the given callback function.
+///
+/// If the bytes are not a valid request, `callback` is not called and the parsing error is
+/// returned instead.
 fn parse_request_bytes<F: FnOnce(Request) -> Response>(
     byte_stream: &[u8],
     callback: F,
-) -> Response {
-    let request = Request::try_from(byte_stream, None);
-    match request {
-        Ok(request) => callback(request),
-        Err(err) => match err {
-            RequestError::BodyWithoutPendingRequest
-            | RequestError::HeadersWithoutPendingRequest
-            | RequestError::Overflow
-            | RequestError::Underflow => {
-                build_response(StatusCode::BadRequest, Body::new(err.to_string()))
-            }
-            RequestError::InvalidUri(err_msg) => {
-                build_response(StatusCode::BadRequest, Body::new(err_msg.to_string()))
-            }
-            RequestError::InvalidHttpVersion(err_msg)
-            | RequestError::InvalidHttpMethod(err_msg) => {
-                build_response(StatusCode::NotImplemented, Body::new(err_msg.to_string()))
-            }
-            RequestError::HeaderError(err_msg) => {
-                build_response(StatusCode::BadRequest, Body::new(err_msg.to_string()))
-            }
-            RequestError::InvalidRequest => build_response(
-                StatusCode::BadRequest,
-                Body::new("Invalid request.".to_string()),
-            ),
-            RequestError::SizeLimitExceeded(_, _) => {
-                build_response(StatusCode::PayloadTooLarge, Body::new(err.to_string()))
-            }
-        },
+) -> Result<Response, RequestError> {
+    Request::try_from(byte_stream, None).map(callback)
+}
+
+/// Builds the response for a request that could not be parsed.
+fn error_response(err: RequestError) -> Response {
+    match err {
+        RequestError::BodyWithoutPendingRequest
+        | RequestError::HeadersWithoutPendingRequest
+        | RequestError::Overflow
+        | RequestError::Underflow => {
+            build_response(StatusCode::BadRequest, Body::new(err.to_string()))
+        }
+        RequestError::InvalidUri(err_msg) => {
+            build_response(StatusCode::BadRequest, Body::new(err_msg.to_string()))
+        }
+        RequestError::InvalidHttpVersion(err_msg) | RequestError::InvalidHttpMethod(err_msg) => {
+            build_response(StatusCode::NotImplemented, Body::new(err_msg.to_string()))
+        }
+        RequestError::HeaderError(err_msg) => {
+            build_response(StatusCode::BadRequest, Body::new(err_msg.to_string()))
+        }
+        RequestError::InvalidRequest => build_response(
+            StatusCode::BadRequest,
+            Body::new("Invalid request.".to_string()),
+        ),
+        RequestError::SizeLimitExceeded(_, _) => {
+            build_response(StatusCode::PayloadTooLarge, Body::new(err.to_string()))
+        }
     }
 }
 
@@ -580,19 +699,92 @@ mod tests {
     }
 
     #[test]
+    fn test_endpoint_retransmits_after_dup_ack() {
+        // A duplicate ACK, such as a stale one that reached the MMDS through another TX queue than
+        // the guest's newer segments, makes the connection resend from the oldest unacknowledged
+        // byte. The endpoint keeps the whole response until it is acknowledged, and must offer it.
+        let mut buf = [0u8; 500];
+        let mut write_buf = [0u8; RCV_BUF_MAX_SIZE as usize + 100];
+        let t = ConnectionTester::new();
+
+        let mut syn = t.write_syn(buf.as_mut());
+        syn.set_flags_after_ns(TcpFlags::SYN);
+        let remote_isn = syn.sequence_number();
+        let mut endpoint = Endpoint::new_with_defaults(&syn).unwrap();
+        let endpoint_isn = endpoint
+            .write_next_segment(write_buf.as_mut(), t.mss_reserved)
+            .unwrap()
+            .inner()
+            .sequence_number();
+        let mut ack = t.write_ctrl(buf.as_mut());
+        ack.set_flags_after_ns(TcpFlags::ACK);
+        ack.set_ack_number(endpoint_isn.wrapping_add(1));
+        endpoint.receive_segment(&ack, mock_callback);
+        assert!(endpoint.connection.is_established());
+
+        let request = b"GET http://169.254.169.255/asdfghjkl HTTP/1.1\r\n\r\n";
+        let remote_first_not_sent =
+            remote_isn.wrapping_add(1 + u32::try_from(request.len()).unwrap());
+        {
+            let mut data = t.write_data(write_buf.as_mut(), request.as_ref());
+            data.set_flags_after_ns(TcpFlags::ACK);
+            data.set_sequence_number(remote_isn.wrapping_add(1));
+            data.set_ack_number(endpoint_isn.wrapping_add(1));
+            endpoint.receive_segment(&data, mock_callback);
+        }
+        let (sent_seq, sent) = {
+            let s = endpoint
+                .write_next_segment(write_buf.as_mut(), t.mss_reserved)
+                .unwrap();
+            (s.inner().sequence_number(), s.inner().payload().to_vec())
+        };
+        assert_eq!(sent_seq, endpoint_isn.wrapping_add(1));
+        assert!(from_utf8(&sent).unwrap().contains("200"));
+
+        // The guest ACKs again what it had already ACKed while the response is in flight.
+        let mut dup = t.write_ctrl(buf.as_mut());
+        dup.set_flags_after_ns(TcpFlags::ACK);
+        dup.set_sequence_number(remote_first_not_sent);
+        dup.set_ack_number(endpoint_isn.wrapping_add(1));
+        endpoint.receive_segment(&dup, mock_callback);
+        assert!(endpoint.connection.dup_ack_pending());
+
+        // The response goes out again, from its first byte.
+        let tx_errors = METRICS.mmds.tx_errors.count();
+        let s = endpoint
+            .write_next_segment(write_buf.as_mut(), t.mss_reserved)
+            .unwrap();
+        assert_eq!(s.inner().sequence_number(), sent_seq);
+        assert_eq!(s.inner().payload(), sent.as_slice());
+        assert_eq!(METRICS.mmds.tx_errors.count(), tx_errors);
+        assert!(!endpoint.connection.dup_ack_pending());
+
+        // Once the guest ACKs it, the response is done and there is nothing left to send.
+        let mut ack = t.write_ctrl(buf.as_mut());
+        ack.set_flags_after_ns(TcpFlags::ACK);
+        ack.set_sequence_number(remote_first_not_sent);
+        ack.set_ack_number(sent_seq.wrapping_add(u32::try_from(sent.len()).unwrap()));
+        endpoint.receive_segment(&ack, mock_callback);
+        assert!(endpoint.response_buf.is_empty());
+        assert_eq!(endpoint.next_segment_status(), NextSegmentStatus::Nothing);
+    }
+
+    #[test]
     fn test_parse_request_bytes_error() {
         // Test unsupported HTTP version.
         let request_bytes = b"GET http://169.254.169.255/ HTTP/2.0\r\n\r\n";
         let mut expected_response = Response::new(Version::Http11, StatusCode::NotImplemented);
         expected_response.set_body(Body::new("Unsupported HTTP version.".to_string()));
-        let actual_response = parse_request_bytes(request_bytes, mock_callback);
+        let actual_response =
+            error_response(parse_request_bytes(request_bytes, mock_callback).unwrap_err());
         assert_eq!(actual_response, expected_response);
 
         // Test invalid URI (empty URI).
         let request_bytes = b"GET   HTTP/1.0\r\n\r\n";
         let mut expected_response = Response::new(Version::Http11, StatusCode::BadRequest);
         expected_response.set_body(Body::new("Empty URI not allowed.".to_string()));
-        let actual_response = parse_request_bytes(request_bytes, mock_callback);
+        let actual_response =
+            error_response(parse_request_bytes(request_bytes, mock_callback).unwrap_err());
         assert_eq!(actual_response, expected_response);
 
         // Test invalid HTTP methods.
@@ -601,7 +793,9 @@ mod tests {
             let request_bytes = format!("{} http://169.254.169.255/ HTTP/1.0\r\n\r\n", method);
             let mut expected_response = Response::new(Version::Http11, StatusCode::NotImplemented);
             expected_response.set_body(Body::new("Unsupported HTTP method.".to_string()));
-            let actual_response = parse_request_bytes(request_bytes.as_bytes(), mock_callback);
+            let actual_response = error_response(
+                parse_request_bytes(request_bytes.as_bytes(), mock_callback).unwrap_err(),
+            );
             assert_eq!(actual_response, expected_response);
         }
 
@@ -610,7 +804,8 @@ mod tests {
         for method in valid_methods.iter() {
             let request_bytes = format!("{} http://169.254.169.255/ HTTP/1.0\r\n\r\n", method);
             let expected_response = Response::new(Version::Http11, StatusCode::OK);
-            let actual_response = parse_request_bytes(request_bytes.as_bytes(), mock_callback);
+            let actual_response =
+                parse_request_bytes(request_bytes.as_bytes(), mock_callback).unwrap();
             assert_eq!(actual_response, expected_response);
         }
 
@@ -618,7 +813,8 @@ mod tests {
         let request_bytes = b"GET / HTTP/1.1\r\n";
         let mut expected_response = Response::new(Version::Http11, StatusCode::BadRequest);
         expected_response.set_body(Body::new("Invalid request.".to_string()));
-        let actual_response = parse_request_bytes(request_bytes, mock_callback);
+        let actual_response =
+            error_response(parse_request_bytes(request_bytes, mock_callback).unwrap_err());
         assert_eq!(actual_response, expected_response);
 
         // Test invalid HTTP headers.
@@ -628,6 +824,7 @@ mod tests {
                                  Content-Length: 26\r\n\r\nthis is not\n\r\na json \nbody";
         assert!(
             parse_request_bytes(request_bytes, mock_callback)
+                .unwrap()
                 .body()
                 .is_none()
         );
@@ -640,7 +837,8 @@ mod tests {
         expected_response.set_body(Body::new(
             "Invalid value. Key:Content-Length; Value: alpha".to_string(),
         ));
-        let actual_response = parse_request_bytes(request_bytes, mock_callback);
+        let actual_response =
+            error_response(parse_request_bytes(request_bytes, mock_callback).unwrap_err());
         assert_eq!(actual_response, expected_response);
 
         let request_bytes = b"PATCH http://localhost/home HTTP/1.1\r\n\
@@ -652,7 +850,327 @@ mod tests {
         expected_response.set_body(Body::new(
             "Invalid value. Key:Accept-Encoding; Value: *;q=0".to_string(),
         ));
-        let actual_response = parse_request_bytes(request_bytes, mock_callback);
+        let actual_response =
+            error_response(parse_request_bytes(request_bytes, mock_callback).unwrap_err());
         assert_eq!(actual_response, expected_response);
+    }
+
+    // What a client saw while talking to an endpoint.
+    #[derive(Debug, Default)]
+    struct Exchange {
+        // The payloads of the segments the endpoint sent.
+        responses: Vec<String>,
+        // How many requests reached the callback.
+        requests: usize,
+        fin: bool,
+        rst: bool,
+    }
+
+    // Opens a connection to a new endpoint and sends each element of `segments` as one TCP
+    // segment, which acknowledges everything the endpoint has sent so far. After the last one, the
+    // client acknowledges everything the endpoint sends, until it has nothing left to send.
+    fn exchange(segments: &[&[u8]]) -> Exchange {
+        let mut client_buf = [0u8; RCV_BUF_MAX_SIZE as usize + 100];
+        let mut endpoint_buf = [0u8; RCV_BUF_MAX_SIZE as usize + 100];
+        let t = ConnectionTester::new();
+        let mut out = Exchange::default();
+
+        let mut syn = t.write_syn(client_buf.as_mut());
+        syn.set_flags_after_ns(TcpFlags::SYN);
+        let mut client_seq = syn.sequence_number().wrapping_add(1);
+        let mut endpoint = Endpoint::new_with_defaults(&syn).unwrap();
+        let mut endpoint_seq = endpoint
+            .write_next_segment(endpoint_buf.as_mut(), t.mss_reserved)
+            .unwrap()
+            .inner()
+            .sequence_number()
+            .wrapping_add(1);
+        let mut ack = t.write_ctrl(client_buf.as_mut());
+        ack.set_flags_after_ns(TcpFlags::ACK);
+        ack.set_sequence_number(client_seq);
+        ack.set_ack_number(endpoint_seq);
+        endpoint.receive_segment(&ack, mock_callback);
+
+        // A pure ACK (`None`) follows the last segment, and the client then ACKs each segment the
+        // endpoint sends on its own.
+        'segments: for next in segments.iter().copied().map(Some).chain([None]) {
+            let payload = next.unwrap_or_default();
+            let mut data = match next {
+                Some(_) => t.write_data(client_buf.as_mut(), payload),
+                None => t.write_ctrl(client_buf.as_mut()),
+            };
+            data.set_flags_after_ns(TcpFlags::ACK);
+            data.set_sequence_number(client_seq);
+            data.set_ack_number(endpoint_seq);
+            endpoint.receive_segment(&data, |request| {
+                out.requests += 1;
+                mock_callback(request)
+            });
+            client_seq = client_seq.wrapping_add(u32::try_from(payload.len()).unwrap());
+
+            // The bound only keeps a broken endpoint from hanging the test.
+            for _ in 0..16 {
+                let Some(segment) =
+                    endpoint.write_next_segment(endpoint_buf.as_mut(), t.mss_reserved)
+                else {
+                    break;
+                };
+                let segment = segment.inner();
+                let flags = segment.flags_after_ns();
+                if flags.intersects(TcpFlags::RST) {
+                    out.rst = true;
+                    break 'segments;
+                }
+                let fin = flags.intersects(TcpFlags::FIN);
+                out.fin |= fin;
+                if segment.payload_len() > 0 {
+                    out.responses
+                        .push(from_utf8(segment.payload()).unwrap().to_string());
+                } else if !fin {
+                    // A pure ACK, there's nothing to acknowledge.
+                    continue;
+                }
+                endpoint_seq = segment
+                    .sequence_number()
+                    .wrapping_add(u32::from(segment.payload_len()))
+                    .wrapping_add(u32::from(fin));
+
+                if next.is_some() {
+                    // The client's next segment carries the ACK.
+                    continue;
+                }
+                let mut ack = t.write_ctrl(client_buf.as_mut());
+                ack.set_flags_after_ns(TcpFlags::ACK);
+                ack.set_sequence_number(client_seq);
+                ack.set_ack_number(endpoint_seq);
+                endpoint.receive_segment(&ack, |request| {
+                    out.requests += 1;
+                    mock_callback(request)
+                });
+            }
+        }
+        out
+    }
+
+    // Checks that the endpoint answered a single request with `status`, without calling the
+    // callback, and then closed the connection.
+    fn assert_rejected(segments: &[&[u8]], status: &str) -> Exchange {
+        let exchange = exchange(segments);
+        assert_eq!(exchange.requests, 0, "{exchange:?}");
+        assert_eq!(exchange.responses.len(), 1, "{exchange:?}");
+        assert!(
+            exchange.responses[0].starts_with(&format!("HTTP/1.1 {status} ")),
+            "{exchange:?}"
+        );
+        assert!(exchange.fin && !exchange.rst, "{exchange:?}");
+        exchange
+    }
+
+    #[test]
+    fn test_unparsable_request_closes_connection() {
+        let get = b"GET http://169.254.169.254/ HTTP/1.1\r\n\r\n";
+
+        // Well framed requests on one connection are all answered.
+        let exchange = exchange(&[&[get.as_slice(), get].concat(), get]);
+        assert_eq!(exchange.requests, 3, "{exchange:?}");
+        assert_eq!(exchange.responses.len(), 3, "{exchange:?}");
+        assert!(!exchange.fin && !exchange.rst, "{exchange:?}");
+
+        // Whatever follows a request that can't be parsed is never parsed itself.
+        let bad_method = b"FOO http://169.254.169.254/ HTTP/1.1\r\n\r\n";
+        assert_rejected(&[&[bad_method.as_slice(), get].concat()], "501");
+        assert_rejected(&[bad_method, get], "501");
+
+        // A request that declares a body is rejected, and the body must not become a request
+        // either, whether it arrives with the headers or after the error response.
+        let declares_body = format!(
+            "PUT http://169.254.169.254/latest/api/token HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            get.len()
+        );
+        let declares_body = declares_body.as_bytes();
+        assert_rejected(&[&[declares_body, get].concat()], "400");
+        assert_rejected(&[declares_body, get], "400");
+    }
+
+    #[test]
+    fn test_data_after_fin_resets_connection() {
+        // The first chunk acknowledges the error response, so it arrives before our FIN and is
+        // discarded. The second acknowledges the FIN and resets the connection. Resetting on the
+        // first one would mean no FIN was ever sent.
+        let chunk = [b'x'; 100];
+        let headers = format!(
+            "PUT http://169.254.169.254/latest/api/token HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            chunk.len() * 2
+        );
+        let exchange = exchange(&[headers.as_bytes(), chunk.as_slice(), chunk.as_slice()]);
+        assert_eq!(exchange.requests, 0, "{exchange:?}");
+        assert_eq!(exchange.responses.len(), 1, "{exchange:?}");
+        assert!(
+            exchange.responses[0].starts_with("HTTP/1.1 400 "),
+            "{exchange:?}"
+        );
+        assert!(exchange.fin && exchange.rst, "{exchange:?}");
+    }
+
+    #[test]
+    fn test_frame_request() {
+        let get = b"GET http://169.254.169.254/ HTTP/1.1\r\nAccept: text/plain\r\n\r\n";
+        assert_eq!(frame_request(get), Ok(Some(get.len())));
+        // Only the first of several requests is framed.
+        assert_eq!(
+            frame_request(&[get.as_slice(), get].concat()),
+            Ok(Some(get.len()))
+        );
+        for len in 0..get.len() {
+            assert_eq!(frame_request(&get[..len]), Ok(None), "{len}");
+        }
+
+        // The next request is framed separately, even if it is malformed or incomplete.
+        for (next, expected) in [
+            (
+                b"GET http://169.254.169.254/ HTTP/1.1\n\n".as_slice(),
+                Err(RequestError::InvalidRequest),
+            ),
+            (
+                b"GET http://169.254.169.254/ HTTP/1.1\rX\r\n\r\n".as_slice(),
+                Err(RequestError::InvalidRequest),
+            ),
+            (
+                b"GET http://169.254.169.254/ HTTP/1.1\r".as_slice(),
+                Ok(None),
+            ),
+        ] {
+            let pipelined = [get.as_slice(), next].concat();
+            assert_eq!(frame_request(&pipelined), Ok(Some(get.len())), "{next:?}");
+            assert_eq!(frame_request(&pipelined[get.len()..]), expected, "{next:?}");
+        }
+
+        for invalid in [
+            b"\n".as_slice(),
+            b"GET http://169.254.169.254/ HTTP/1.1\n\n",
+            b"GET http://169.254.169.254/ HTTP/1.1\r\n\n",
+            b"GET http://169.254.169.254/ HTTP/1.1\r\r\n\r\n",
+            b"GET http://169.254.169.254/ HTTP/1.1\r\nX-A: a\nb\r\n\r\n",
+            b"GET http://169.254.169.254/ HTTP/1.1\r\nX-A: a\rb\r\n\r\n",
+        ] {
+            assert_eq!(
+                frame_request(invalid),
+                Err(RequestError::InvalidRequest),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_malformed_second_request_preserves_first_response() {
+        let get = b"GET http://169.254.169.254/ HTTP/1.1\r\n\r\n";
+        for invalid in [
+            b"GET http://169.254.169.254/ HTTP/1.1\n\n".as_slice(),
+            b"GET http://169.254.169.254/ HTTP/1.1\rX\r\n\r\n",
+        ] {
+            let together = [get.as_slice(), invalid].concat();
+            let after_cr = [&get[get.len() - 1..], invalid].concat();
+            let cases: &[&[&[u8]]] = &[
+                &[together.as_slice()],
+                &[get.as_slice(), invalid],
+                &[&get[..get.len() - 1], after_cr.as_slice()],
+            ];
+            for segments in cases {
+                let exchange = exchange(segments);
+                assert_eq!(exchange.requests, 1, "{exchange:?}");
+                assert_eq!(exchange.responses.len(), 2, "{exchange:?}");
+                assert!(
+                    exchange.responses[0].starts_with("HTTP/1.1 200 "),
+                    "{exchange:?}"
+                );
+                assert!(
+                    exchange.responses[1].starts_with("HTTP/1.1 400 "),
+                    "{exchange:?}"
+                );
+                assert!(exchange.fin && !exchange.rst, "{exchange:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_lone_line_feed_closes_connection() {
+        // micro_http only ends header lines at CRLF, so it reads this Content-Length as part of
+        // the X-A value, while an implementation that ends lines at LF sees a body.
+        let get = b"GET http://169.254.169.254/ HTTP/1.1\r\n\r\n";
+        let hidden_body = format!(
+            "PUT http://169.254.169.254/latest/api/token HTTP/1.1\r\n\
+             X-A: a\nContent-Length: {}\r\n\r\n",
+            get.len()
+        );
+        assert_rejected(&[&[hidden_body.as_bytes(), get].concat()], "400");
+    }
+
+    #[test]
+    fn test_frame_request_body_headers() {
+        let request = |headers: &str| {
+            format!("PUT http://169.254.169.254/latest/api/token HTTP/1.1\r\n{headers}\r\n")
+        };
+
+        for accepted in [
+            "",
+            "Content-Length: 0\r\n",
+            "content-length:  0 \r\n",
+            "X-metadata-token-ttl-seconds: 60\r\nAccept: text/plain\r\n",
+        ] {
+            let request = request(accepted);
+            assert_eq!(
+                frame_request(request.as_bytes()),
+                Ok(Some(request.len())),
+                "{accepted:?}"
+            );
+        }
+
+        for rejected in [
+            "Content-Length: 1\r\n",
+            "Content-Length: 5\r\nContent-Length: 0\r\n",
+            "Content-Length: 0\r\nContent-Length: 0\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "transfer-encoding: Chunked\r\n",
+            "Transfer-Encoding: gzip, chunked\r\n",
+            "Transfer-Encoding: identity\r\n",
+            // Header names must be tokens, without whitespace around them.
+            "Transfer-Encoding : chunked\r\n",
+            " Transfer-Encoding: chunked\r\n",
+            "Content-Length\u{a0}: 5\r\n",
+            ": 5\r\n",
+            "Content-Length\r\n",
+        ] {
+            assert_eq!(
+                frame_request(request(rejected).as_bytes()),
+                Err(RequestError::InvalidRequest),
+                "{rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_body_headers_close_connection() {
+        let get = b"GET http://169.254.169.254/ HTTP/1.1\r\n\r\n";
+        let put = "PUT http://169.254.169.254/latest/api/token HTTP/1.1\r\n";
+
+        // micro_http accepts this request and ignores its chunked body. The chunk data starts
+        // with CRLF so that, once the chunk size line is skipped, it reads as a request.
+        let mut chunked = format!(
+            "{put}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n\r\n",
+            get.len() + 2
+        )
+        .into_bytes();
+        chunked.extend_from_slice(get);
+        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert_rejected(&[&chunked], "400");
+
+        // micro_http keeps the last Content-Length, an intermediary may use the first one.
+        let mut duplicate = format!(
+            "{put}Content-Length: {}\r\nContent-Length: 0\r\n\r\n",
+            get.len()
+        )
+        .into_bytes();
+        duplicate.extend_from_slice(get);
+        assert_rejected(&[&duplicate], "400");
     }
 }

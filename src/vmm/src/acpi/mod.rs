@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use acpi_tables::fadt::{FADT_F_HW_REDUCED_ACPI, FADT_F_PWR_BUTTON, FADT_F_SLP_BUTTON};
-use acpi_tables::{Aml, Dsdt, Fadt, Madt, Mcfg, Rsdp, Sdt, Xsdt, aml};
+use acpi_tables::{Dsdt, Fadt, Madt, Mcfg, Rsdp, Sdt, Xsdt, aml};
 use vm_allocator::AllocPolicy;
 
 use crate::Vcpu;
@@ -86,17 +86,8 @@ impl AcpiTableWriter<'_> {
     ) -> Result<u64, AcpiError> {
         let mut dsdt_data = Vec::new();
 
-        // Virtio-devices DSDT data
-        dsdt_data.extend_from_slice(&device_manager.mmio_devices.dsdt_data);
-
-        // Add GED and VMGenID AML data.
-        device_manager
-            .acpi_devices
-            .append_aml_bytes(&mut dsdt_data)?;
-
-        if let Some(pci_segment) = &device_manager.pci_devices.pci_segment {
-            pci_segment.append_aml_bytes(&mut dsdt_data)?;
-        }
+        // Device DSDT data.
+        device_manager.append_aml_bytes(&mut dsdt_data)?;
 
         // Architecture specific DSDT data
         setup_arch_dsdt(&mut dsdt_data)?;
@@ -165,8 +156,15 @@ impl AcpiTableWriter<'_> {
         &mut self,
         resource_allocator: &mut ResourceAllocator,
         pci_mmio_config_addr: u64,
+        end_bus: u8,
     ) -> Result<u64, AcpiError> {
-        let mut mcfg = Mcfg::new(OEM_ID, *b"FCMVMCFG", OEM_REVISION, pci_mmio_config_addr);
+        let mut mcfg = Mcfg::new(
+            OEM_ID,
+            *b"FCMVMCFG",
+            OEM_REVISION,
+            pci_mmio_config_addr,
+            end_bus,
+        );
         self.write_acpi_table(resource_allocator, &mut mcfg)
     }
 
@@ -199,12 +197,16 @@ pub(crate) fn create_acpi_tables(
     resource_allocator: &mut ResourceAllocator,
     vcpus: &[Vcpu],
 ) -> Result<(), AcpiError> {
+    let last_bus = device_manager
+        .pci_devices()
+        .map_or(0, |pci_devices| pci_devices.pci_segment().last_bus_number());
+
     let mut writer = AcpiTableWriter { mem };
     let dsdt_addr = writer.build_dsdt(device_manager, resource_allocator)?;
 
     let fadt_addr = writer.build_fadt(resource_allocator, dsdt_addr)?;
     let madt_addr = writer.build_madt(resource_allocator, vcpus.len().try_into().unwrap())?;
-    let mcfg_addr = writer.build_mcfg(resource_allocator, layout::PCI_MMCONFIG_START)?;
+    let mcfg_addr = writer.build_mcfg(resource_allocator, layout::PCI_MMCONFIG_START, last_bus)?;
     let xsdt_addr = writer.build_xsdt(resource_allocator, fadt_addr, madt_addr, mcfg_addr)?;
     writer.build_rsdp(xsdt_addr)
 }

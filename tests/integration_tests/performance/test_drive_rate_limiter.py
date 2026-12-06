@@ -6,7 +6,10 @@
 import json
 import os
 
+import pytest
+
 import host_tools.drive as drive_tools
+from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
 
 MB = 2**20
 
@@ -31,11 +34,14 @@ def check_iops_limit(ssh_connection, block_size, count, min_time, max_time):
     assert runtime_ms < max_time * 1000
 
 
-def test_patch_drive_limiter(uvm_plain):
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+# Assumes it can do a fixed amount of work in a fixed time.
+@pytest.mark.serial
+def test_patch_drive_limiter(uvm, num_queues):
     """
     Test replacing the drive rate-limiter after guest boot works.
     """
-    test_microvm = uvm_plain
+    test_microvm = uvm
     test_microvm.spawn()
     # Set up the microVM with 2 vCPUs, 512 MiB of RAM, 1 network iface, a root
     # file system, and a scratch drive.
@@ -54,6 +60,7 @@ def test_patch_drive_limiter(uvm_plain):
             "bandwidth": {"size": 10 * MB, "refill_time": 100},
             "ops": {"size": 100, "refill_time": 100},
         },
+        num_queues=num_queues,
     )
     test_microvm.start()
 

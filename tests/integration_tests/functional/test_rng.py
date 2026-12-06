@@ -4,50 +4,43 @@
 
 import pytest
 
+from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
 from framework.utils import check_entropy
+from framework.vm_backend import (
+    VM_BACKEND_ENCLAVE_DIRECT,
+    VM_BACKEND_KVM,
+    pin_vm_backend,
+)
 from host_tools.network import SSHConnection
 
 
-def uvm_with_rng_booted(uvm_plain_any, microvm_factory, rate_limiter):
-    """Return a booted microvm with virtio-rng configured"""
-    # pylint: disable=unused-argument
-    uvm = uvm_plain_any
+# The two fixtures below shadow the conftest lifecycle stages for the whole
+# module. `uvm_configured` mirrors the conftest stage but spawns at INFO: the
+# virtio-rng device logs so much at DEBUG that the overhead can distort the
+# rate-limiter throughput measurements (see b755a67fb). `uvm_booted` attaches
+# the entropy device before boot; no test requests it directly — the shared
+# `uvm_any`/`uvm_restored` fixtures resolve it by name, so booted and restored
+# variants both carry the device.
+@pytest.fixture
+def uvm_configured(uvm, vcpu_count, mem_size_mib, huge_pages, cpu_template):
+    """Spawned + configured microVM logging at INFO."""
     uvm.spawn(log_level="INFO")
-    uvm.basic_config(vcpu_count=2, mem_size_mib=256)
-    uvm.add_net_iface()
-    uvm.api.entropy.put(rate_limiter=rate_limiter)
-    uvm.start()
-    # Just stuff it in the microvm so we can look at it later
-    uvm.rng_rate_limiter = rate_limiter
+    uvm.basic_config(
+        vcpu_count=vcpu_count,
+        mem_size_mib=mem_size_mib,
+        huge_pages=huge_pages,
+        cpu_template=cpu_template,
+    )
     return uvm
 
 
-def uvm_with_rng_restored(uvm_plain_any, microvm_factory, rate_limiter):
-    """Return a restored uvm with virtio-rng configured"""
-    uvm = uvm_with_rng_booted(uvm_plain_any, microvm_factory, rate_limiter)
-    snapshot = uvm.snapshot_full()
-    uvm.kill()
-    uvm2 = microvm_factory.build_from_snapshot(snapshot)
-    uvm2.rng_rate_limiter = uvm.rng_rate_limiter
-    return uvm2
-
-
-@pytest.fixture(params=[uvm_with_rng_booted, uvm_with_rng_restored])
-def uvm_ctor(request):
-    """Fixture to return uvms with different constructors"""
-    return request.param
-
-
-@pytest.fixture(params=[None])
-def rate_limiter(request):
-    """Fixture to return different rate limiters"""
-    return request.param
-
-
 @pytest.fixture
-def uvm_any(microvm_factory, uvm_ctor, uvm_plain_any, rate_limiter):
-    """Return booted and restored uvms"""
-    return uvm_ctor(uvm_plain_any, microvm_factory, rate_limiter)
+def uvm_booted(uvm_configured):
+    """Booted microVM with a virtio-rng device."""
+    uvm_configured.api.entropy.put()
+    uvm_configured.add_net_iface()
+    uvm_configured.start()
+    return uvm_configured
 
 
 def list_rng_available(ssh_connection: SSHConnection) -> list[str]:
@@ -74,13 +67,14 @@ def assert_virtio_rng_is_current_hwrng_device(ssh_connection: SSHConnection):
     ), "virtio_rng device should be the current used by hwrng"
 
 
-def test_rng_not_present(uvm_nano):
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_rng_not_present(uvm_configured):
     """
     Test a guest microVM *without* an entropy device and ensure that
     we cannot get data from /dev/hwrng
     """
 
-    vm = uvm_nano
+    vm = uvm_configured
     vm.add_net_iface()
     vm.start()
 
@@ -89,6 +83,9 @@ def test_rng_not_present(uvm_nano):
     ), "virtio_rng device should not be available in the uvm"
 
 
+# Confidential enclaves disallow the entropy device (errno 291) that this
+# module's `uvm_booted` attaches.
+@pin_vm_backend([VM_BACKEND_KVM, VM_BACKEND_ENCLAVE_DIRECT])
 def test_rng_present(uvm_any):
     """
     Test a guest microVM with an entropy defined configured and ensure
@@ -214,20 +211,60 @@ def _rate_limiter_id(rate_limiter):
         {"bandwidth": {"size": 10000, "refill_time": 100}},
         {"bandwidth": {"size": 100000, "refill_time": 100}},
     ],
-    indirect=True,
     ids=_rate_limiter_id,
 )
-@pytest.mark.parametrize("uvm_ctor", [uvm_with_rng_booted], indirect=True)
-def test_rng_bw_rate_limiter(uvm_any):
+# Confidential enclaves disallow the entropy device (errno 291).
+@pin_vm_backend([VM_BACKEND_KVM, VM_BACKEND_ENCLAVE_DIRECT])
+def test_rng_bw_rate_limiter(uvm_configured, rate_limiter):
     """
     Test that rate limiter without initial burst budget works
     """
-    vm = uvm_any
-    size = vm.rng_rate_limiter["bandwidth"]["size"]
-    refill_time = vm.rng_rate_limiter["bandwidth"]["refill_time"]
+    vm = uvm_configured
+    vm.api.entropy.put(rate_limiter=rate_limiter)
+    vm.add_net_iface()
+    vm.start()
+
+    size = rate_limiter["bandwidth"]["size"]
+    refill_time = rate_limiter["bandwidth"]["refill_time"]
     expected_kbps = size / refill_time
 
     assert_virtio_rng_is_current_hwrng_device(vm.ssh)
     # Check the rate limiter using a request size equal to the size
     # of the token bucket.
     _check_entropy_rate_limited(vm.ssh, size, expected_kbps)
+
+
+# The enclave transport does not handle virtio device reset: it never consumes
+# reset_count from the info-page device entry header, so a guest driver rebind
+# leaves the parent with stale queue state.
+@pin_vm_backend(VM_BACKEND_KVM)
+def test_device_reset(uvm):
+    """
+    Test that virtio-rng device reset works.
+    """
+    vm = uvm
+    vm.spawn()
+    vm.basic_config()
+    vm.add_net_iface()
+    vm.api.entropy.put()
+    vm.start()
+
+    # Verify the rng device works.
+    vm.ssh.check_output("dd if=/dev/hwrng of=/dev/null bs=32 count=1")
+
+    # Find the virtio rng device.
+    virtio_dev = vm.ssh.check_output(
+        "ls -d /sys/bus/virtio/drivers/virtio_rng/virtio* | xargs -n1 basename"
+    ).stdout.strip()
+
+    vm.ssh.check_output(
+        f"echo {virtio_dev} > /sys/bus/virtio/drivers/virtio_rng/unbind"
+    )
+
+    # Verify the rng device is gone.
+    ret = vm.ssh.run("ls /sys/bus/virtio/drivers/virtio_rng/virtio*")
+    assert ret.returncode != 0
+
+    # Rebind and verify it works again.
+    vm.ssh.check_output(f"echo {virtio_dev} > /sys/bus/virtio/drivers/virtio_rng/bind")
+    vm.ssh.check_output("dd if=/dev/hwrng of=/dev/null bs=32 count=1")

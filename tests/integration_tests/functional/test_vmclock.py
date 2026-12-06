@@ -3,20 +3,25 @@
 """Test VMclock device emulation"""
 
 import pytest
+from tenacity import Retrying, stop_after_delay, wait_fixed
+
+from framework.artifacts import ACPI_GUEST_KERNELS, pin_guest_kernel
+from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
+
+# KVM-only: snapshotting is not supported on enclave VMs.
+pytestmark = [
+    pin_vm_backend(VM_BACKEND_KVM),
+    pin_guest_kernel(ACPI_GUEST_KERNELS),
+]
 
 
-@pytest.fixture(scope="function")
-def vm_with_vmclock(uvm_plain_acpi, bin_vmclock_path):
-    """Create a VM with VMclock support and the `vmclock` test binary under `/tmp/vmclock`"""
-    basevm = uvm_plain_acpi
-    basevm.spawn()
-
-    basevm.basic_config()
-    basevm.add_net_iface()
-    basevm.start()
-    basevm.ssh.scp_put(bin_vmclock_path, "/tmp/vmclock")
-
-    yield basevm
+# Decorates the shared `uvm_booted` stage via same-name chaining: every booted
+# VM in this module carries the vmclock test binary under /tmp/vmclock.
+@pytest.fixture
+def uvm_booted(uvm_booted, bin_vmclock_path):
+    """Booted microVM with the vmclock test binary installed."""
+    uvm_booted.ssh.scp_put(bin_vmclock_path, "/tmp/vmclock")
+    return uvm_booted
 
 
 def parse_vmclock(vm, use_mmap=False):
@@ -36,22 +41,26 @@ def parse_vmclock(vm, use_mmap=False):
 def parse_vmclock_from_poll(vm, expected_notifications):
     """Parse the output of the 'vmclock -p' command in the guest"""
 
-    _, stdout, _ = vm.ssh.check_output("cat /tmp/vmclock.out")
-    fields = stdout.strip().split("\n")
+    # The poller prints asynchronously: the fields once at start and again
+    # after each notification. Wait for the expected notification and its
+    # fields to be there.
+    for attempt in Retrying(
+        wait=wait_fixed(0.1), stop=stop_after_delay(5), reraise=True
+    ):
+        with attempt:
+            _, stdout, _ = vm.ssh.check_output("cat /tmp/vmclock.out")
+            fields = stdout.strip().split("\n")
+            nr_notifications = fields.count("Got VMClock notification")
+            assert nr_notifications == expected_notifications
+            assert fields[-1].startswith("VMCLOCK_VM_GENERATION_COUNTER")
 
-    nr_notifications = 0
-    for line in fields:
-        if line == "Got VMClock notification":
-            nr_notifications += 1
-
-    assert nr_notifications == expected_notifications
     return dict(item.split(": ") for item in fields if item.startswith("VMCLOCK"))
 
 
 @pytest.mark.parametrize("use_mmap", [False, True], ids=["read()", "mmap()"])
-def test_vmclock_read_fields(vm_with_vmclock, use_mmap):
+def test_vmclock_read_fields(uvm_booted, use_mmap):
     """Make sure that we expose the expected values in the VMclock struct"""
-    vm = vm_with_vmclock
+    vm = uvm_booted
     vmclock = parse_vmclock(vm, use_mmap)
 
     assert vmclock["VMCLOCK_FLAG_VM_GEN_COUNTER_PRESENT"] == "true"
@@ -66,10 +75,10 @@ def test_vmclock_read_fields(vm_with_vmclock, use_mmap):
 
 
 @pytest.mark.parametrize("use_mmap", [False, True], ids=["read()", "mmap()"])
-def test_snapshot_update(vm_with_vmclock, microvm_factory, snapshot_type, use_mmap):
+def test_snapshot_update(uvm_booted, microvm_factory, snapshot_type, use_mmap):
     """Test that `disruption_marker` and `vm_generation_counter` are updated
     upon snapshot resume"""
-    basevm = vm_with_vmclock
+    basevm = uvm_booted
 
     vmclock = parse_vmclock(basevm, use_mmap)
     assert vmclock["VMCLOCK_FLAG_VM_GEN_COUNTER_PRESENT"] == "true"
@@ -88,9 +97,9 @@ def test_snapshot_update(vm_with_vmclock, microvm_factory, snapshot_type, use_mm
         assert vmclock["VMCLOCK_VM_GENERATION_COUNTER"] == f"{i+1}"
 
 
-def test_vmclock_notifications(vm_with_vmclock, microvm_factory, snapshot_type):
+def test_vmclock_notifications(uvm_booted, microvm_factory, snapshot_type):
     """Test that Firecracker will send a notification on snapshot load"""
-    basevm = vm_with_vmclock
+    basevm = uvm_booted
 
     # Launch vmclock utility in polling mode
     basevm.ssh.check_output("/tmp/vmclock -p > /tmp/vmclock.out 2>&1 &")

@@ -4,13 +4,10 @@
 use std::io;
 use std::ops::{Deref, Range};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
 
 use bitvec::vec::BitVec;
 use serde::{Deserialize, Serialize};
-use vm_memory::{
-    Address, Bytes, GuestAddress, GuestMemory, GuestMemoryError, GuestMemoryRegion, GuestUsize,
-};
+use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryBackend};
 use vmm_sys_util::eventfd::EventFd;
 
 use super::{MEM_NUM_QUEUES, MEM_QUEUE};
@@ -20,21 +17,18 @@ use crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1;
 use crate::devices::virtio::generated::virtio_mem::{
     self, VIRTIO_MEM_F_UNPLUGGED_INACCESSIBLE, virtio_mem_config,
 };
-use crate::devices::virtio::iov_deque::IovDequeError;
 use crate::devices::virtio::mem::VIRTIO_MEM_DEV_ID;
-use crate::devices::virtio::mem::metrics::METRICS;
+use crate::devices::virtio::mem::metrics::{self, VirtioMemDeviceMetrics};
 use crate::devices::virtio::mem::request::{BlockRangeState, Request, RequestedRange, Response};
 use crate::devices::virtio::queue::{
-    DescriptorChain, FIRECRACKER_MAX_QUEUE_SIZE, InvalidAvailIdx, Queue, QueueError,
+    DescriptorChain, FIRECRACKER_MAX_QUEUE_SIZE, InvalidAvailIdx, Queue, QueueConfig, QueueError,
 };
 use crate::devices::virtio::transport::{VirtioInterrupt, VirtioInterruptType};
 use crate::impl_device_type;
-use crate::logger::{IncMetric, debug, error, info};
-use crate::utils::{bytes_to_mib, mib_to_bytes, u64_to_usize, usize_to_u64};
+use crate::logger::{IncMetric, debug, error, info, warn};
+use crate::utils::{bytes_to_u32_mib, u32_mib_to_bytes, u64_to_usize, usize_to_u64};
 use crate::vstate::interrupts::InterruptError;
-use crate::vstate::memory::{
-    ByteValued, GuestMemoryExtension, GuestMemoryMmap, GuestRegionMmap, GuestRegionType,
-};
+use crate::vstate::memory::{ByteValued, GuestMemoryExtension, GuestMemoryMmap, GuestRegionType};
 use crate::vstate::vm::{KvmVm, VmError};
 
 // SAFETY: virtio_mem_config only contains plain data types
@@ -74,9 +68,11 @@ pub enum VirtioMemError {
     PlugRequestBlockStateInvalid(BlockRangeState),
     /// Plug request rejected as plugged_size would be greater than requested_size
     PlugRequestIsTooBig,
+    /// Byte length of {0} blocks overflows
+    BlockCountOverflow(usize),
     /// The requested range cannot be unplugged because it's {0:?}.
     UnplugRequestBlockStateInvalid(BlockRangeState),
-    /// There was an error updating the KVM slot.
+    /// There was an error updating the KVM slot: {0}
     UpdateKvmSlot(VmError),
 }
 
@@ -98,6 +94,7 @@ pub struct VirtioMem {
     // Bitmap to track which blocks are plugged
     pub(crate) plugged_blocks: BitVec,
     vm: Arc<KvmVm>,
+    metrics: Arc<VirtioMemDeviceMetrics>,
 }
 
 /// Memory hotplug device status information.
@@ -105,39 +102,44 @@ pub struct VirtioMem {
 #[serde(deny_unknown_fields)]
 pub struct VirtioMemStatus {
     /// Block size in MiB.
-    pub block_size_mib: usize,
+    pub block_size_mib: u32,
     /// Total memory size in MiB that can be hotplugged.
-    pub total_size_mib: usize,
+    pub total_size_mib: u32,
     /// Size of the KVM slots in MiB.
-    pub slot_size_mib: usize,
+    pub slot_size_mib: u32,
     /// Currently plugged memory size in MiB.
-    pub plugged_size_mib: usize,
+    pub plugged_size_mib: u32,
     /// Requested memory size in MiB.
-    pub requested_size_mib: usize,
+    pub requested_size_mib: u32,
 }
 
 impl VirtioMem {
     pub fn new(
         vm: Arc<KvmVm>,
         addr: GuestAddress,
-        total_size_mib: usize,
-        block_size_mib: usize,
-        slot_size_mib: usize,
+        total_size_mib: u32,
+        block_size_mib: u32,
+        slot_size_mib: u32,
     ) -> Result<Self, VirtioMemError> {
-        let queues = vec![Queue::new(FIRECRACKER_MAX_QUEUE_SIZE); MEM_NUM_QUEUES];
+        let queues = (0..MEM_NUM_QUEUES)
+            .map(|_| Queue::new(FIRECRACKER_MAX_QUEUE_SIZE))
+            .collect();
         let config = virtio_mem_config {
             addr: addr.raw_value(),
-            region_size: mib_to_bytes(total_size_mib) as u64,
-            block_size: mib_to_bytes(block_size_mib) as u64,
+            region_size: u32_mib_to_bytes(total_size_mib),
+            block_size: u32_mib_to_bytes(block_size_mib),
             ..Default::default()
         };
-        let plugged_blocks = BitVec::repeat(false, total_size_mib / block_size_mib);
+        let plugged_blocks = BitVec::repeat(
+            false,
+            u64_to_usize((total_size_mib / block_size_mib).into()),
+        );
 
         Self::from_state(
             vm,
             queues,
             config,
-            mib_to_bytes(slot_size_mib),
+            u64_to_usize(u32_mib_to_bytes(slot_size_mib)),
             plugged_blocks,
         )
     }
@@ -154,6 +156,8 @@ impl VirtioMem {
             .map(|_| EventFd::new(libc::EFD_NONBLOCK))
             .collect::<Result<Vec<EventFd>, io::Error>>()?;
 
+        let metrics = metrics::register();
+
         Ok(Self {
             avail_features: (1 << VIRTIO_F_VERSION_1) | (1 << VIRTIO_MEM_F_UNPLUGGED_INACCESSIBLE),
             acked_features: 0u64,
@@ -165,6 +169,7 @@ impl VirtioMem {
             vm,
             slot_size,
             plugged_blocks,
+            metrics,
         })
     }
 
@@ -173,28 +178,28 @@ impl VirtioMem {
     }
 
     /// Gets the total hotpluggable size.
-    pub fn total_size_mib(&self) -> usize {
-        bytes_to_mib(u64_to_usize(self.config.region_size))
+    pub fn total_size_mib(&self) -> u32 {
+        bytes_to_u32_mib(self.config.region_size)
     }
 
     /// Gets the block size.
-    pub fn block_size_mib(&self) -> usize {
-        bytes_to_mib(u64_to_usize(self.config.block_size))
+    pub fn block_size_mib(&self) -> u32 {
+        bytes_to_u32_mib(self.config.block_size)
     }
 
     /// Gets the block size.
-    pub fn slot_size_mib(&self) -> usize {
-        bytes_to_mib(self.slot_size)
+    pub fn slot_size_mib(&self) -> u32 {
+        bytes_to_u32_mib(usize_to_u64(self.slot_size))
     }
 
     /// Gets the total size of the plugged memory blocks.
-    pub fn plugged_size_mib(&self) -> usize {
-        bytes_to_mib(u64_to_usize(self.config.plugged_size))
+    pub fn plugged_size_mib(&self) -> u32 {
+        bytes_to_u32_mib(self.config.plugged_size)
     }
 
     /// Gets the requested size
-    pub fn requested_size_mib(&self) -> usize {
-        bytes_to_mib(u64_to_usize(self.config.requested_size))
+    pub fn requested_size_mib(&self) -> u32 {
+        bytes_to_u32_mib(self.config.requested_size)
     }
 
     pub fn status(&self) -> VirtioMemStatus {
@@ -217,8 +222,11 @@ impl VirtioMem {
         &self.device_state.active_state().unwrap().mem
     }
 
-    fn nb_blocks_to_len(&self, nb_blocks: usize) -> usize {
-        nb_blocks * u64_to_usize(self.config.block_size)
+    /// Byte length of `nb_blocks` guest-requested blocks.
+    fn nb_blocks_to_len(&self, nb_blocks: usize) -> Result<usize, VirtioMemError> {
+        nb_blocks
+            .checked_mul(u64_to_usize(self.config.block_size))
+            .ok_or(VirtioMemError::BlockCountOverflow(nb_blocks))
     }
 
     /// Returns the state of all the blocks in the given range.
@@ -288,8 +296,9 @@ impl VirtioMem {
             .map_err(VirtioMemError::QueueError)
     }
 
-    /// Checks that the range provided by the driver is within the usable memory region
-    fn validate_range(&self, range: &RequestedRange) -> Result<(), VirtioMemError> {
+    /// Checks that the range provided by the driver is within the usable memory region and
+    /// returns its length in bytes.
+    fn validate_range(&self, range: &RequestedRange) -> Result<usize, VirtioMemError> {
         // Ensure the range is aligned
         if !range
             .addr
@@ -311,12 +320,13 @@ impl VirtioMem {
             .ok_or(VirtioMemError::InvalidRange(*range))?;
 
         // Ensure the end offset (exclusive) is within the usable region
-        let end_off = start_off
-            .checked_add(usize_to_u64(self.nb_blocks_to_len(range.nb_blocks)))
+        let len = self.nb_blocks_to_len(range.nb_blocks)?;
+        let _end_off = start_off
+            .checked_add(usize_to_u64(len))
             .filter(|&end_off| end_off <= self.config.usable_region_size)
             .ok_or(VirtioMemError::InvalidRange(*range))?;
 
-        Ok(())
+        Ok(len)
     }
 
     fn unchecked_block_range(&self, range: &RequestedRange) -> Range<usize> {
@@ -325,18 +335,18 @@ impl VirtioMem {
         start_block..(start_block + range.nb_blocks)
     }
 
-    fn process_plug_request(&mut self, range: &RequestedRange) -> Result<(), VirtioMemError> {
-        self.validate_range(range)?;
+    /// Plugs the range and returns its length in bytes.
+    fn process_plug_request(&mut self, range: &RequestedRange) -> Result<usize, VirtioMemError> {
+        let len = self.validate_range(range)?;
 
-        if self.config.plugged_size + usize_to_u64(self.nb_blocks_to_len(range.nb_blocks))
-            > self.config.requested_size
-        {
+        // Both terms are at most `usable_region_size`, so the sum cannot overflow.
+        if self.config.plugged_size + usize_to_u64(len) > self.config.requested_size {
             return Err(VirtioMemError::PlugRequestIsTooBig);
         }
 
         match self.range_state(range) {
             // the range was validated
-            BlockRangeState::Unplugged => self.update_range(range, true),
+            BlockRangeState::Unplugged => self.update_range(range, true).map(|()| len),
             state => Err(VirtioMemError::PlugRequestBlockStateInvalid(state)),
         }
     }
@@ -347,31 +357,31 @@ impl VirtioMem {
         resp_addr: GuestAddress,
         used_idx: u16,
     ) -> Result<(), VirtioMemError> {
-        METRICS.plug_count.inc();
-        let _metric = METRICS.plug_agg.record_latency_metrics();
+        let metrics = Arc::clone(&self.metrics);
+        metrics.plug_count.inc();
+        let _metric = metrics.plug_agg.record_latency_metrics();
 
         let response = match self.process_plug_request(range) {
             Err(err) => {
-                METRICS.plug_fails.inc();
+                self.metrics.plug_fails.inc();
                 error!("virtio-mem: Failed to plug range: {}", err);
                 Response::error()
             }
-            Ok(_) => {
-                METRICS
-                    .plug_bytes
-                    .add(usize_to_u64(self.nb_blocks_to_len(range.nb_blocks)));
+            Ok(len) => {
+                self.metrics.plug_bytes.add(usize_to_u64(len));
                 Response::ack()
             }
         };
         self.write_response(response, resp_addr, used_idx)
     }
 
-    fn process_unplug_request(&mut self, range: &RequestedRange) -> Result<(), VirtioMemError> {
-        self.validate_range(range)?;
+    /// Unplugs the range and returns its length in bytes.
+    fn process_unplug_request(&mut self, range: &RequestedRange) -> Result<usize, VirtioMemError> {
+        let len = self.validate_range(range)?;
 
         match self.range_state(range) {
             // the range was validated
-            BlockRangeState::Plugged => self.update_range(range, false),
+            BlockRangeState::Plugged => self.update_range(range, false).map(|()| len),
             state => Err(VirtioMemError::UnplugRequestBlockStateInvalid(state)),
         }
     }
@@ -382,18 +392,18 @@ impl VirtioMem {
         resp_addr: GuestAddress,
         used_idx: u16,
     ) -> Result<(), VirtioMemError> {
-        METRICS.unplug_count.inc();
-        let _metric = METRICS.unplug_agg.record_latency_metrics();
+        let metrics = Arc::clone(&self.metrics);
+        metrics.unplug_count.inc();
+        let _metric = metrics.unplug_agg.record_latency_metrics();
+
         let response = match self.process_unplug_request(range) {
             Err(err) => {
-                METRICS.unplug_fails.inc();
+                self.metrics.unplug_fails.inc();
                 error!("virtio-mem: Failed to unplug range: {}", err);
                 Response::error()
             }
-            Ok(_) => {
-                METRICS
-                    .unplug_bytes
-                    .add(usize_to_u64(self.nb_blocks_to_len(range.nb_blocks)));
+            Ok(len) => {
+                self.metrics.unplug_bytes.add(usize_to_u64(len));
                 Response::ack()
             }
         };
@@ -405,15 +415,17 @@ impl VirtioMem {
         resp_addr: GuestAddress,
         used_idx: u16,
     ) -> Result<(), VirtioMemError> {
-        METRICS.unplug_all_count.inc();
-        let _metric = METRICS.unplug_all_agg.record_latency_metrics();
+        let metrics = Arc::clone(&self.metrics);
+        metrics.unplug_all_count.inc();
+        let _metric = metrics.unplug_all_agg.record_latency_metrics();
+
         let range = RequestedRange {
             addr: self.guest_address(),
             nb_blocks: self.plugged_blocks.len(),
         };
         let response = match self.update_range(&range, false) {
             Err(err) => {
-                METRICS.unplug_all_fails.inc();
+                self.metrics.unplug_all_fails.inc();
                 error!("virtio-mem: Failed to unplug all: {}", err);
                 Response::error()
             }
@@ -431,11 +443,13 @@ impl VirtioMem {
         resp_addr: GuestAddress,
         used_idx: u16,
     ) -> Result<(), VirtioMemError> {
-        METRICS.state_count.inc();
-        let _metric = METRICS.state_agg.record_latency_metrics();
+        let metrics = Arc::clone(&self.metrics);
+        metrics.state_count.inc();
+        let _metrics = metrics.state_agg.record_latency_metrics();
+
         let response = match self.validate_range(range) {
             Err(err) => {
-                METRICS.state_fails.inc();
+                self.metrics.state_fails.inc();
                 error!("virtio-mem: Failed to retrieve state of range: {}", err);
                 Response::error()
             }
@@ -447,8 +461,6 @@ impl VirtioMem {
 
     fn process_mem_queue(&mut self) -> Result<(), VirtioMemError> {
         while let Some(desc) = self.queues[MEM_QUEUE].pop()? {
-            let index = desc.index;
-
             let (req, resp_addr, used_idx) = self.parse_request(&desc)?;
             debug!("virtio-mem: Request: {:?}", req);
             // Handle request and write response
@@ -470,15 +482,15 @@ impl VirtioMem {
     }
 
     pub(crate) fn process_mem_queue_event(&mut self) {
-        METRICS.queue_event_count.inc();
+        self.metrics.queue_event_count.inc();
         if let Err(err) = self.queue_events[MEM_QUEUE].read() {
-            METRICS.queue_event_fails.inc();
+            self.metrics.queue_event_fails.inc();
             error!("Failed to read mem queue event: {err}");
             return;
         }
 
         if let Err(err) = self.process_mem_queue() {
-            METRICS.queue_event_fails.inc();
+            self.metrics.queue_event_fails.inc();
             error!("virtio-mem: Failed to process queue: {err}");
         }
     }
@@ -499,71 +511,121 @@ impl VirtioMem {
         &self.activate_event
     }
 
-    fn update_kvm_slots(&self, updated_range: &RequestedRange) -> Result<(), VirtioMemError> {
+    /// Applies the request to a single KVM slot: updates KVM first and, only if that succeeds,
+    /// commits the block state for the blocks the request touches and (when unplugging) discards
+    /// them. Committing after the KVM update keeps the block state consistent with KVM on a partial
+    /// failure, and a block is never discarded before it is committed as unplugged.
+    ///
+    /// Returns `true` if the slot's discard failed. That is not fatal and is not reported to the
+    /// driver; the caller aggregates it into a single metric per request.
+    fn apply_range_to_slot(
+        &mut self,
+        slot_num: u32,
+        slot_first_block: usize,
+        slot_nb_blocks: usize,
+        req_blocks: &Range<usize>,
+        plug: bool,
+    ) -> Result<bool, VirtioMemError> {
+        let slot_blocks = slot_first_block..(slot_first_block + slot_nb_blocks);
+        let touched = slot_blocks.start.max(req_blocks.start)..slot_blocks.end.min(req_blocks.end);
+        // The slot stays plugged into KVM if any of its blocks is plugged once the request applies.
+        let keep_plugged = slot_blocks.clone().any(|b| {
+            if touched.contains(&b) {
+                plug
+            } else {
+                self.plugged_blocks[b]
+            }
+        });
+
         let hp_region = self
             .guest_memory()
             .iter()
             .find(|r| r.region_type == GuestRegionType::Hotpluggable)
             .expect("there should be one and only one hotpluggable region");
         hp_region
-            .slots_intersecting_range(
-                updated_range.addr,
-                self.nb_blocks_to_len(updated_range.nb_blocks),
-            )
-            .try_for_each(|slot| {
-                let slot_range = RequestedRange {
-                    addr: slot.guest_addr,
-                    nb_blocks: slot.slice.len() / u64_to_usize(self.config.block_size),
-                };
-                match self.range_state(&slot_range) {
-                    BlockRangeState::Mixed | BlockRangeState::Plugged => {
-                        hp_region.update_slot(&self.vm, &slot, true)
-                    }
-                    BlockRangeState::Unplugged => hp_region.update_slot(&self.vm, &slot, false),
-                }
-                .map_err(VirtioMemError::UpdateKvmSlot)
-            })
+            .update_slot(&self.vm, &hp_region.mem_slot(slot_num), keep_plugged)
+            .map_err(VirtioMemError::UpdateKvmSlot)?;
+
+        let plugged_before = self.plugged_blocks[touched.clone()].count_ones();
+        self.plugged_blocks[touched.clone()].fill(plug);
+        let plugged_after = self.plugged_blocks[touched.clone()].count_ones();
+        self.config.plugged_size -= usize_to_u64(
+            self.nb_blocks_to_len(plugged_before)
+                .expect("plugged_before is bounded by a single KVM slot's block count"),
+        );
+        self.config.plugged_size += usize_to_u64(
+            self.nb_blocks_to_len(plugged_after)
+                .expect("plugged_after is bounded by a single KVM slot's block count"),
+        );
+
+        if !plug {
+            let addr =
+                GuestAddress(self.config.addr + touched.start as u64 * self.config.block_size);
+            if let Err(err) = self.guest_memory().discard_range(
+                addr,
+                self.nb_blocks_to_len(touched.len())
+                    .expect("touched.len() is bounded by a single KVM slot's block count"),
+            ) {
+                error!("virtio-mem: Failed to discard memory range: {}", err);
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
-    /// Plugs/unplugs the given range
+    /// Plugs/unplugs the given range, one KVM slot at a time.
     ///
     /// Note: the range passed to this function must be within the device memory to avoid
     /// out-of-bound panics.
     fn update_range(&mut self, range: &RequestedRange, plug: bool) -> Result<(), VirtioMemError> {
-        // Update internal state
-        let block_range = self.unchecked_block_range(range);
-        let plugged_blocks_slice = &mut self.plugged_blocks[block_range];
-        let plugged_before = plugged_blocks_slice.count_ones();
-        plugged_blocks_slice.fill(plug);
-        let plugged_after = plugged_blocks_slice.count_ones();
-        self.config.plugged_size -= usize_to_u64(self.nb_blocks_to_len(plugged_before));
-        self.config.plugged_size += usize_to_u64(self.nb_blocks_to_len(plugged_after));
+        let block_size = self.config.block_size;
+        let req_blocks = self.unchecked_block_range(range);
 
-        // If unplugging, discard the range
-        if !plug {
-            self.guest_memory()
-                .discard_range(range.addr, self.nb_blocks_to_len(range.nb_blocks))
-                .inspect_err(|err| {
-                    // Failure to discard is not fatal and is not reported to the driver. It only
-                    // gets logged.
-                    METRICS.unplug_discard_fails.inc();
-                    error!("virtio-mem: Failed to discard memory range: {}", err);
-                });
+        // Nothing is plugged in this range, so there is nothing to discard. UNPLUG_ALL covers the
+        // whole region, so this skip avoids repeatedly re-discarding an already-unplugged region.
+        if !plug && self.plugged_blocks[req_blocks.clone()].count_ones() == 0 {
+            return Ok(());
         }
 
-        self.update_kvm_slots(range)
+        // Snapshot the intersecting slots so the loop can borrow `self` mutably to commit state.
+        let slots: Vec<(u32, usize, usize)> = {
+            let hp_region = self
+                .guest_memory()
+                .iter()
+                .find(|r| r.region_type == GuestRegionType::Hotpluggable)
+                .expect("there should be one and only one hotpluggable region");
+            hp_region
+                .slots_intersecting_range(range.addr, self.nb_blocks_to_len(range.nb_blocks)?)
+                .map(|(slot, _)| {
+                    let first_block =
+                        u64_to_usize((slot.guest_addr.0 - self.config.addr) / block_size);
+                    (
+                        slot.slot,
+                        first_block,
+                        slot.slice.len() / u64_to_usize(block_size),
+                    )
+                })
+                .collect()
+        };
+
+        let mut discard_failed = false;
+        for (slot_num, first_block, block_count) in slots {
+            discard_failed |=
+                self.apply_range_to_slot(slot_num, first_block, block_count, &req_blocks, plug)?;
+        }
+        if discard_failed {
+            self.metrics.unplug_discard_fails.inc();
+        }
+        Ok(())
     }
 
     /// Updates the requested size of the virtio-mem device.
-    pub fn update_requested_size(
-        &mut self,
-        requested_size_mib: usize,
-    ) -> Result<(), VirtioMemError> {
-        let requested_size = usize_to_u64(mib_to_bytes(requested_size_mib));
+    pub fn update_requested_size(&mut self, requested_size_mib: u32) -> Result<(), VirtioMemError> {
         if !self.is_activated() {
             return Err(VirtioMemError::DeviceNotActive);
         }
 
+        let requested_size = u32_mib_to_bytes(requested_size_mib);
         if !requested_size.is_multiple_of(self.config.block_size) {
             return Err(VirtioMemError::InvalidSize(requested_size));
         }
@@ -602,16 +664,20 @@ impl VirtioDevice for VirtioMem {
         VIRTIO_MEM_DEV_ID
     }
 
-    fn queues(&self) -> &[Queue] {
-        &self.queues
+    fn num_queues(&self) -> usize {
+        self.queues.len()
     }
 
-    fn queues_mut(&mut self) -> &mut [Queue] {
-        &mut self.queues
+    fn queue_config(&self, index: usize) -> Option<&QueueConfig> {
+        self.queues.get(index).map(|queue| &queue.config)
     }
 
-    fn queue_events(&self) -> &[EventFd] {
-        &self.queue_events
+    fn queue_config_mut(&mut self, index: usize) -> Option<&mut QueueConfig> {
+        self.queues.get_mut(index).map(|queue| &mut queue.config)
+    }
+
+    fn queue_event(&self, index: usize) -> Option<&EventFd> {
+        self.queue_events.get(index)
     }
 
     fn interrupt_trigger(&self) -> &dyn VirtioInterrupt {
@@ -634,26 +700,45 @@ impl VirtioDevice for VirtioMem {
         self.acked_features = acked_features;
     }
 
-    fn read_config(&self, offset: u64, data: &mut [u8]) {
-        let offset = u64_to_usize(offset);
-        self.config
-            .as_slice()
-            .get(offset..offset + data.len())
-            .map(|s| data.copy_from_slice(s))
-            .unwrap_or_else(|| {
-                error!(
-                    "virtio-mem: Config read offset+length {offset}+{} out of bounds",
-                    data.len()
-                )
-            })
+    fn config_as_bytes(&self) -> &[u8] {
+        self.config.as_slice()
     }
 
-    fn write_config(&mut self, offset: u64, _data: &[u8]) {
-        error!("virtio-mem: Attempted write to read-only config space at offset {offset}");
+    fn write_config(&mut self, offset: u64, data: &[u8]) {
+        warn!(
+            "virtio-mem: guest driver attempted to write device config (offset={:#x}, len={:#x})",
+            offset,
+            data.len()
+        );
     }
 
     fn is_activated(&self) -> bool {
         self.device_state.is_activated()
+    }
+
+    fn deactivate(&mut self) {
+        self.device_state = DeviceState::Inactive;
+    }
+
+    fn _reset(&mut self) -> bool {
+        // Virtio spec, section 5.15.5.2:
+        // The device MUST NOT change the state of memory blocks during device
+        // reset. The device MUST NOT modify memory or memory properties of
+        // plugged memory blocks during device reset.
+        //
+        // Note: the Linux virtio-mem driver does not support rebinding when
+        // memory is plugged
+        true
+    }
+
+    fn reset_queues(&mut self) {
+        self.queues.iter_mut().for_each(Queue::reset);
+    }
+
+    fn commit_dirty(&self) {
+        for queue in &self.queues {
+            queue.commit_dirty();
+        }
     }
 
     fn activate(
@@ -661,11 +746,13 @@ impl VirtioDevice for VirtioMem {
         mem: GuestMemoryMmap,
         interrupt: Arc<dyn VirtioInterrupt>,
     ) -> Result<(), ActivateError> {
+        assert!(!self.is_activated());
+
         if (self.acked_features & (1 << VIRTIO_MEM_F_UNPLUGGED_INACCESSIBLE)) == 0 {
             error!(
                 "virtio-mem: VIRTIO_MEM_F_UNPLUGGED_INACCESSIBLE feature not acknowledged by guest"
             );
-            METRICS.activate_fails.inc();
+            self.metrics.activate_fails.inc();
             return Err(ActivateError::RequiredFeatureNotAcked(
                 "VIRTIO_MEM_F_UNPLUGGED_INACCESSIBLE",
             ));
@@ -678,7 +765,7 @@ impl VirtioDevice for VirtioMem {
 
         self.device_state = DeviceState::Activated(ActiveState { mem, interrupt });
         if self.activate_event.write(1).is_err() {
-            METRICS.activate_fails.inc();
+            self.metrics.activate_fails.inc();
             self.device_state = DeviceState::Inactive;
             return Err(ActivateError::EventFd);
         }
@@ -689,7 +776,9 @@ impl VirtioDevice for VirtioMem {
     fn kick(&mut self) {
         if self.is_activated() {
             info!("kick mem {}.", self.id());
-            self.process_virtio_queues();
+            if let Err(err) = self.process_virtio_queues() {
+                error!("virtio-mem: Failed to process queues: {err}");
+            }
         }
     }
 }
@@ -698,9 +787,9 @@ impl VirtioDevice for VirtioMem {
 pub(crate) mod test_utils {
     use super::*;
     use crate::devices::virtio::test_utils::test::VirtioTestDevice;
-    use crate::test_utils::single_region_mem;
+    use crate::utils::mib_to_bytes;
     use crate::vmm_config::machine_config::HugePageConfig;
-    use crate::vstate::memory;
+    use crate::vstate::memory::{self, GuestMemoryRegionState};
     use crate::vstate::vm::tests::setup_vm_with_memory;
 
     impl VirtioTestDevice for VirtioMem {
@@ -708,7 +797,7 @@ pub(crate) mod test_utils {
             self.queues = queues;
         }
 
-        fn num_queues(&self) -> usize {
+        fn num_queues_supported(&self) -> usize {
             MEM_NUM_QUEUES
         }
     }
@@ -717,35 +806,43 @@ pub(crate) mod test_utils {
         let mut vm = setup_vm_with_memory(0x1000);
         let addr = GuestAddress(512 << 30);
         vm.register_hotpluggable_memory_region(
-            memory::anonymous(
-                std::iter::once((addr, mib_to_bytes(1024))),
-                false,
-                HugePageConfig::None,
-            )
-            .unwrap()
-            .pop()
-            .unwrap(),
+            memory::anonymous(&[(addr, mib_to_bytes(1024))], false, HugePageConfig::None)
+                .unwrap()
+                .pop()
+                .unwrap(),
             mib_to_bytes(128),
-        );
+        )
+        .unwrap();
         let vm = Arc::new(vm);
         VirtioMem::new(vm, addr, 1024, 2, 128).unwrap()
+    }
+
+    pub(crate) fn default_hotpluggable_region() -> GuestMemoryRegionState {
+        GuestMemoryRegionState {
+            base_address: 512 << 30,
+            size: mib_to_bytes(1024),
+            region_type: GuestRegionType::Hotpluggable,
+            plugged: vec![false; 8],
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::ptr::null_mut;
-
-    use serde_json::de;
-    use vm_memory::guest_memory;
-    use vm_memory::mmap::MmapRegionBuilder;
 
     use super::*;
     use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceType};
     use crate::devices::virtio::mem::device::test_utils::default_virtio_mem;
     use crate::devices::virtio::queue::VIRTQ_DESC_F_WRITE;
     use crate::devices::virtio::test_utils::test::VirtioTestHelper;
+    use crate::utils::mib_to_bytes;
     use crate::vstate::vm::tests::setup_vm_with_memory;
+
+    #[test]
+    fn test_queue_accessors() {
+        let mut mem_dev = default_virtio_mem();
+        crate::devices::virtio::test_utils::check_queue_accessors(&mut mem_dev);
+    }
 
     #[test]
     fn test_new() {
@@ -763,38 +860,41 @@ mod tests {
 
         assert!(!mem.is_activated());
 
-        assert_eq!(mem.queues().len(), MEM_NUM_QUEUES);
-        assert_eq!(mem.queue_events().len(), MEM_NUM_QUEUES);
+        assert_eq!(mem.queues.len(), MEM_NUM_QUEUES);
+        assert_eq!(mem.num_queues(), MEM_NUM_QUEUES);
+        assert!((0..mem.num_queues()).all(|index| mem.queue_event(index).is_some()));
     }
 
     #[test]
     fn test_from_state() {
         let vm = setup_vm_with_memory(0x1000);
         let vm = Arc::new(vm);
-        let queues = vec![Queue::new(FIRECRACKER_MAX_QUEUE_SIZE); MEM_NUM_QUEUES];
+        let queues = (0..MEM_NUM_QUEUES)
+            .map(|_| Queue::new(FIRECRACKER_MAX_QUEUE_SIZE))
+            .collect();
         let addr = 512 << 30;
-        let region_size_mib = 2048;
-        let block_size_mib = 2;
-        let slot_size_mib = 128;
-        let plugged_size_mib = 512;
-        let usable_region_size = mib_to_bytes(1024) as u64;
+        let region_size_mib: u32 = 2048;
+        let block_size_mib: u32 = 2;
+        let slot_size_mib: u32 = 128;
+        let plugged_size_mib: u32 = 512;
+        let usable_region_size = u32_mib_to_bytes(1024);
         let config = virtio_mem_config {
             addr,
-            region_size: mib_to_bytes(region_size_mib) as u64,
-            block_size: mib_to_bytes(block_size_mib) as u64,
-            plugged_size: mib_to_bytes(plugged_size_mib) as u64,
+            region_size: u32_mib_to_bytes(region_size_mib),
+            block_size: u32_mib_to_bytes(block_size_mib),
+            plugged_size: u32_mib_to_bytes(plugged_size_mib),
             usable_region_size,
             ..Default::default()
         };
         let plugged_blocks = BitVec::repeat(
             false,
-            mib_to_bytes(region_size_mib) / mib_to_bytes(block_size_mib),
+            u64_to_usize((region_size_mib / block_size_mib).into()),
         );
         let mem = VirtioMem::from_state(
             vm,
             queues,
             config,
-            mib_to_bytes(slot_size_mib),
+            u64_to_usize(u32_mib_to_bytes(slot_size_mib)),
             plugged_blocks,
         )
         .unwrap();
@@ -807,38 +907,23 @@ mod tests {
     }
 
     #[test]
-    fn test_read_config() {
+    fn test_config_as_bytes() {
         let mem = default_virtio_mem();
-        let mut data = [0u8; 8];
+        let config = mem.config_as_bytes();
 
-        mem.read_config(0, &mut data);
+        assert_eq!(config.len(), std::mem::size_of::<virtio_mem_config>());
         assert_eq!(
-            u64::from_le_bytes(data),
-            mib_to_bytes(mem.block_size_mib()) as u64
+            u64::from_le_bytes(config[0..8].try_into().unwrap()),
+            u32_mib_to_bytes(mem.block_size_mib())
         );
-
-        mem.read_config(16, &mut data);
-        assert_eq!(u64::from_le_bytes(data), 512 << 30);
-
-        mem.read_config(24, &mut data);
         assert_eq!(
-            u64::from_le_bytes(data),
-            mib_to_bytes(mem.total_size_mib()) as u64
+            u64::from_le_bytes(config[16..24].try_into().unwrap()),
+            512 << 30
         );
-    }
-
-    #[test]
-    fn test_read_config_out_of_bounds() {
-        let mem = default_virtio_mem();
-
-        let mut data = [0u8; 8];
-        let config_size = std::mem::size_of::<virtio_mem_config>();
-        mem.read_config(config_size as u64, &mut data);
-        assert_eq!(data, [0u8; 8]); // Should remain unchanged
-
-        let mut data = vec![0u8; config_size];
-        mem.read_config(8, &mut data);
-        assert_eq!(data, vec![0u8; config_size]); // Should remain unchanged
+        assert_eq!(
+            u64::from_le_bytes(config[24..32].try_into().unwrap()),
+            u32_mib_to_bytes(mem.total_size_mib())
+        );
     }
 
     #[test]
@@ -865,7 +950,7 @@ mod tests {
 
     #[test]
     fn test_status() {
-        let mut mem = default_virtio_mem();
+        let mem = default_virtio_mem();
         let status = mem.status();
         assert_eq!(
             status,
@@ -918,76 +1003,61 @@ mod tests {
 
     #[test]
     fn test_event_fail_descriptor_chain_too_short() {
-        let mut mem_dev = default_virtio_mem();
+        let mem_dev = default_virtio_mem();
         let guest_mem = mem_dev.vm.guest_memory().clone();
         let mut th = test_helper(mem_dev, &guest_mem);
-
-        let queue_event_count = METRICS.queue_event_count.count();
-        let queue_event_fails = METRICS.queue_event_fails.count();
 
         th.add_desc_chain(MEM_QUEUE, 0, &[(0, REQ_SIZE, 0)]);
         assert_eq!(th.emulate_for_msec(100).unwrap(), 1);
 
-        assert_eq!(METRICS.queue_event_count.count(), queue_event_count + 1);
-        assert_eq!(METRICS.queue_event_fails.count(), queue_event_fails + 1);
+        assert_eq!(th.device().metrics.queue_event_count.count(), 1);
+        assert_eq!(th.device().metrics.queue_event_fails.count(), 1);
     }
 
     #[test]
     fn test_event_fail_descriptor_length_too_small() {
-        let mut mem_dev = default_virtio_mem();
+        let mem_dev = default_virtio_mem();
         let guest_mem = mem_dev.vm.guest_memory().clone();
         let mut th = test_helper(mem_dev, &guest_mem);
-
-        let queue_event_count = METRICS.queue_event_count.count();
-        let queue_event_fails = METRICS.queue_event_fails.count();
 
         th.add_desc_chain(MEM_QUEUE, 0, &[(0, 1, 0)]);
         assert_eq!(th.emulate_for_msec(100).unwrap(), 1);
 
-        assert_eq!(METRICS.queue_event_count.count(), queue_event_count + 1);
-        assert_eq!(METRICS.queue_event_fails.count(), queue_event_fails + 1);
+        assert_eq!(th.device().metrics.queue_event_count.count(), 1);
+        assert_eq!(th.device().metrics.queue_event_fails.count(), 1);
     }
 
     #[test]
     fn test_event_fail_unexpected_writeonly_descriptor() {
-        let mut mem_dev = default_virtio_mem();
+        let mem_dev = default_virtio_mem();
         let guest_mem = mem_dev.vm.guest_memory().clone();
         let mut th = test_helper(mem_dev, &guest_mem);
-
-        let queue_event_count = METRICS.queue_event_count.count();
-        let queue_event_fails = METRICS.queue_event_fails.count();
 
         th.add_desc_chain(MEM_QUEUE, 0, &[(0, REQ_SIZE, VIRTQ_DESC_F_WRITE)]);
         assert_eq!(th.emulate_for_msec(100).unwrap(), 1);
 
-        assert_eq!(METRICS.queue_event_count.count(), queue_event_count + 1);
-        assert_eq!(METRICS.queue_event_fails.count(), queue_event_fails + 1);
+        assert_eq!(th.device().metrics.queue_event_count.count(), 1);
+        assert_eq!(th.device().metrics.queue_event_fails.count(), 1);
     }
 
     #[test]
     fn test_event_fail_unexpected_readonly_descriptor() {
-        let mut mem_dev = default_virtio_mem();
+        let mem_dev = default_virtio_mem();
         let guest_mem = mem_dev.vm.guest_memory().clone();
         let mut th = test_helper(mem_dev, &guest_mem);
-
-        let queue_event_count = METRICS.queue_event_count.count();
-        let queue_event_fails = METRICS.queue_event_fails.count();
 
         th.add_desc_chain(MEM_QUEUE, 0, &[(0, REQ_SIZE, 0), (1, RESP_SIZE, 0)]);
         assert_eq!(th.emulate_for_msec(100).unwrap(), 1);
 
-        assert_eq!(METRICS.queue_event_count.count(), queue_event_count + 1);
-        assert_eq!(METRICS.queue_event_fails.count(), queue_event_fails + 1);
+        assert_eq!(th.device().metrics.queue_event_count.count(), 1);
+        assert_eq!(th.device().metrics.queue_event_fails.count(), 1);
     }
 
     #[test]
     fn test_event_fail_response_descriptor_length_too_small() {
-        let mut mem_dev = default_virtio_mem();
+        let mem_dev = default_virtio_mem();
         let guest_mem = mem_dev.vm.guest_memory().clone();
         let mut th = test_helper(mem_dev, &guest_mem);
-
-        let queue_event_count = METRICS.queue_event_count.count();
-        let queue_event_fails = METRICS.queue_event_fails.count();
 
         th.add_desc_chain(
             MEM_QUEUE,
@@ -996,8 +1066,8 @@ mod tests {
         );
         assert_eq!(th.emulate_for_msec(100).unwrap(), 1);
 
-        assert_eq!(METRICS.queue_event_count.count(), queue_event_count + 1);
-        assert_eq!(METRICS.queue_event_fails.count(), queue_event_fails + 1);
+        assert_eq!(th.device().metrics.queue_event_count.count(), 1);
+        assert_eq!(th.device().metrics.queue_event_fails.count(), 1);
     }
 
     #[test]
@@ -1009,7 +1079,7 @@ mod tests {
 
     #[test]
     fn test_update_requested_size_invalid_size() {
-        let mut mem_dev = default_virtio_mem();
+        let mem_dev = default_virtio_mem();
         let guest_mem = mem_dev.vm.guest_memory().clone();
         let mut th = test_helper(mem_dev, &guest_mem);
 
@@ -1020,11 +1090,19 @@ mod tests {
         // Size too large
         let result = th.device().update_requested_size(2048);
         assert!(matches!(result, Err(VirtioMemError::InvalidSize(_))));
+
+        // The largest request is converted without wrapping.
+        let expected_size = u64::from(u32::MAX) << 20;
+        let result = th.device().update_requested_size(u32::MAX);
+        assert!(matches!(
+            result,
+            Err(VirtioMemError::InvalidSize(size)) if size == expected_size
+        ));
     }
 
     #[test]
     fn test_update_requested_size_success() {
-        let mut mem_dev = default_virtio_mem();
+        let mem_dev = default_virtio_mem();
         let guest_mem = mem_dev.vm.guest_memory().clone();
         let mut th = test_helper(mem_dev, &guest_mem);
 
@@ -1034,17 +1112,11 @@ mod tests {
 
     #[test]
     fn test_plug_request_success() {
-        let mut mem_dev = default_virtio_mem();
+        let mem_dev = default_virtio_mem();
         let guest_mem = mem_dev.vm.guest_memory().clone();
         let mut th = test_helper(mem_dev, &guest_mem);
-        th.device().update_requested_size(1024);
+        th.device().update_requested_size(1024).unwrap();
         let addr = th.device().guest_address();
-
-        let queue_event_count = METRICS.queue_event_count.count();
-        let queue_event_fails = METRICS.queue_event_fails.count();
-        let plug_count = METRICS.plug_count.count();
-        let plug_bytes = METRICS.plug_bytes.count();
-        let plug_fails = METRICS.plug_fails.count();
 
         let resp = emulate_request(
             &mut th,
@@ -1054,24 +1126,20 @@ mod tests {
         assert!(resp.is_ack());
         assert_eq!(th.device().plugged_size_mib(), 2);
 
-        assert_eq!(METRICS.queue_event_count.count(), queue_event_count + 1);
-        assert_eq!(METRICS.queue_event_fails.count(), queue_event_fails);
-        assert_eq!(METRICS.plug_count.count(), plug_count + 1);
-        assert_eq!(METRICS.plug_bytes.count(), plug_bytes + (2 << 20));
-        assert_eq!(METRICS.plug_fails.count(), plug_fails);
+        assert_eq!(th.device().metrics.queue_event_count.count(), 1);
+        assert_eq!(th.device().metrics.queue_event_fails.count(), 0);
+        assert_eq!(th.device().metrics.plug_count.count(), 1);
+        assert_eq!(th.device().metrics.plug_bytes.count(), 2 << 20);
+        assert_eq!(th.device().metrics.plug_fails.count(), 0);
     }
 
     #[test]
     fn test_plug_request_too_big() {
-        let mut mem_dev = default_virtio_mem();
+        let mem_dev = default_virtio_mem();
         let guest_mem = mem_dev.vm.guest_memory().clone();
         let mut th = test_helper(mem_dev, &guest_mem);
-        th.device().update_requested_size(2);
+        th.device().update_requested_size(2).unwrap();
         let addr = th.device().guest_address();
-
-        let plug_count = METRICS.plug_count.count();
-        let plug_bytes = METRICS.plug_bytes.count();
-        let plug_fails = METRICS.plug_fails.count();
 
         let resp = emulate_request(
             &mut th,
@@ -1080,17 +1148,17 @@ mod tests {
         );
         assert!(resp.is_error());
 
-        assert_eq!(METRICS.plug_count.count(), plug_count + 1);
-        assert_eq!(METRICS.plug_bytes.count(), plug_bytes);
-        assert_eq!(METRICS.plug_fails.count(), plug_fails + 1);
+        assert_eq!(th.device().metrics.plug_count.count(), 1);
+        assert_eq!(th.device().metrics.plug_bytes.count(), 0);
+        assert_eq!(th.device().metrics.plug_fails.count(), 1);
     }
 
     #[test]
     fn test_plug_request_already_plugged() {
-        let mut mem_dev = default_virtio_mem();
+        let mem_dev = default_virtio_mem();
         let guest_mem = mem_dev.vm.guest_memory().clone();
         let mut th = test_helper(mem_dev, &guest_mem);
-        th.device().update_requested_size(1024);
+        th.device().update_requested_size(1024).unwrap();
         let addr = th.device().guest_address();
 
         // First plug succeeds
@@ -1112,15 +1180,11 @@ mod tests {
 
     #[test]
     fn test_unplug_request_success() {
-        let mut mem_dev = default_virtio_mem();
+        let mem_dev = default_virtio_mem();
         let guest_mem = mem_dev.vm.guest_memory().clone();
         let mut th = test_helper(mem_dev, &guest_mem);
-        th.device().update_requested_size(1024);
+        th.device().update_requested_size(1024).unwrap();
         let addr = th.device().guest_address();
-
-        let unplug_count = METRICS.unplug_count.count();
-        let unplug_bytes = METRICS.unplug_bytes.count();
-        let unplug_fails = METRICS.unplug_fails.count();
 
         // First plug
         let resp = emulate_request(
@@ -1140,22 +1204,18 @@ mod tests {
         assert!(resp.is_ack());
         assert_eq!(th.device().plugged_size_mib(), 0);
 
-        assert_eq!(METRICS.unplug_count.count(), unplug_count + 1);
-        assert_eq!(METRICS.unplug_bytes.count(), unplug_bytes + (2 << 20));
-        assert_eq!(METRICS.unplug_fails.count(), unplug_fails);
+        assert_eq!(th.device().metrics.unplug_count.count(), 1);
+        assert_eq!(th.device().metrics.unplug_bytes.count(), 2 << 20);
+        assert_eq!(th.device().metrics.unplug_fails.count(), 0);
     }
 
     #[test]
     fn test_unplug_request_not_plugged() {
-        let mut mem_dev = default_virtio_mem();
+        let mem_dev = default_virtio_mem();
         let guest_mem = mem_dev.vm.guest_memory().clone();
         let mut th = test_helper(mem_dev, &guest_mem);
-        th.device().update_requested_size(1024);
+        th.device().update_requested_size(1024).unwrap();
         let addr = th.device().guest_address();
-
-        let unplug_count = METRICS.unplug_count.count();
-        let unplug_bytes = METRICS.unplug_bytes.count();
-        let unplug_fails = METRICS.unplug_fails.count();
 
         let resp = emulate_request(
             &mut th,
@@ -1164,21 +1224,18 @@ mod tests {
         );
         assert!(resp.is_error());
 
-        assert_eq!(METRICS.unplug_count.count(), unplug_count + 1);
-        assert_eq!(METRICS.unplug_bytes.count(), unplug_bytes);
-        assert_eq!(METRICS.unplug_fails.count(), unplug_fails + 1);
+        assert_eq!(th.device().metrics.unplug_count.count(), 1);
+        assert_eq!(th.device().metrics.unplug_bytes.count(), 0);
+        assert_eq!(th.device().metrics.unplug_fails.count(), 1);
     }
 
     #[test]
     fn test_unplug_all_request() {
-        let mut mem_dev = default_virtio_mem();
+        let mem_dev = default_virtio_mem();
         let guest_mem = mem_dev.vm.guest_memory().clone();
         let mut th = test_helper(mem_dev, &guest_mem);
-        th.device().update_requested_size(1024);
+        th.device().update_requested_size(1024).unwrap();
         let addr = th.device().guest_address();
-
-        let unplug_all_count = METRICS.unplug_all_count.count();
-        let unplug_all_fails = METRICS.unplug_all_fails.count();
 
         // Plug some blocks
         let resp = emulate_request(
@@ -1194,20 +1251,70 @@ mod tests {
         assert!(resp.is_ack());
         assert_eq!(th.device().plugged_size_mib(), 0);
 
-        assert_eq!(METRICS.unplug_all_count.count(), unplug_all_count + 1);
-        assert_eq!(METRICS.unplug_all_fails.count(), unplug_all_fails);
+        assert_eq!(th.device().metrics.unplug_all_count.count(), 1);
+        assert_eq!(th.device().metrics.unplug_all_fails.count(), 0);
+    }
+
+    /// A plug spanning two slots where the second slot's KVM update fails must leave only the first
+    /// slot's block committed, not the whole request.
+    #[test]
+    fn test_plug_partial_kvm_failure_keeps_state_consistent() {
+        let mem_dev = default_virtio_mem();
+        let guest_mem = mem_dev.vm.guest_memory().clone();
+        let mut th = test_helper(mem_dev, &guest_mem);
+        th.device().update_requested_size(1024).unwrap();
+        let block_size = th.device().config.block_size;
+        // Last block of slot 0 and first block of slot 1.
+        let addr = th.device().guest_address().unchecked_add(63 * block_size);
+
+        th.device().vm.fail_next_set_user_memory_region(2);
+
+        let resp = emulate_request(
+            &mut th,
+            &guest_mem,
+            Request::Plug(RequestedRange { addr, nb_blocks: 2 }),
+        );
+        assert!(resp.is_error());
+
+        assert_eq!(th.device().plugged_size_mib(), 2);
+        let block_range = th
+            .device()
+            .unchecked_block_range(&RequestedRange { addr, nb_blocks: 2 });
+        assert!(th.device().plugged_blocks[block_range.start]);
+        assert!(!th.device().plugged_blocks[block_range.start + 1]);
+    }
+
+    #[test]
+    fn test_repeated_unplug_all_is_noop() {
+        let mem_dev = default_virtio_mem();
+        let guest_mem = mem_dev.vm.guest_memory().clone();
+        let mut th = test_helper(mem_dev, &guest_mem);
+        th.device().update_requested_size(1024).unwrap();
+        let addr = th.device().guest_address();
+
+        let resp = emulate_request(
+            &mut th,
+            &guest_mem,
+            Request::Plug(RequestedRange { addr, nb_blocks: 2 }),
+        );
+        assert!(resp.is_ack());
+        let resp = emulate_request(&mut th, &guest_mem, Request::UnplugAll);
+        assert!(resp.is_ack());
+        assert_eq!(th.device().plugged_size_mib(), 0);
+
+        let resp = emulate_request(&mut th, &guest_mem, Request::UnplugAll);
+        assert!(resp.is_ack());
+        assert_eq!(th.device().plugged_size_mib(), 0);
+        assert_eq!(th.device().metrics.unplug_all_fails.count(), 0);
     }
 
     #[test]
     fn test_state_request_unplugged() {
-        let mut mem_dev = default_virtio_mem();
+        let mem_dev = default_virtio_mem();
         let guest_mem = mem_dev.vm.guest_memory().clone();
         let mut th = test_helper(mem_dev, &guest_mem);
-        th.device().update_requested_size(1024);
+        th.device().update_requested_size(1024).unwrap();
         let addr = th.device().guest_address();
-
-        let state_count = METRICS.state_count.count();
-        let state_fails = METRICS.state_fails.count();
 
         let resp = emulate_request(
             &mut th,
@@ -1216,16 +1323,16 @@ mod tests {
         );
         assert_eq!(resp, Response::ack_with_state(BlockRangeState::Unplugged));
 
-        assert_eq!(METRICS.state_count.count(), state_count + 1);
-        assert_eq!(METRICS.state_fails.count(), state_fails);
+        assert_eq!(th.device().metrics.state_count.count(), 1);
+        assert_eq!(th.device().metrics.state_fails.count(), 0);
     }
 
     #[test]
     fn test_state_request_plugged() {
-        let mut mem_dev = default_virtio_mem();
+        let mem_dev = default_virtio_mem();
         let guest_mem = mem_dev.vm.guest_memory().clone();
         let mut th = test_helper(mem_dev, &guest_mem);
-        th.device().update_requested_size(1024);
+        th.device().update_requested_size(1024).unwrap();
         let addr = th.device().guest_address();
 
         // Plug first
@@ -1247,10 +1354,10 @@ mod tests {
 
     #[test]
     fn test_state_request_mixed() {
-        let mut mem_dev = default_virtio_mem();
+        let mem_dev = default_virtio_mem();
         let guest_mem = mem_dev.vm.guest_memory().clone();
         let mut th = test_helper(mem_dev, &guest_mem);
-        th.device().update_requested_size(1024);
+        th.device().update_requested_size(1024).unwrap();
         let addr = th.device().guest_address();
 
         // Plug first block only
@@ -1272,14 +1379,11 @@ mod tests {
 
     #[test]
     fn test_invalid_range_unaligned() {
-        let mut mem_dev = default_virtio_mem();
+        let mem_dev = default_virtio_mem();
         let guest_mem = mem_dev.vm.guest_memory().clone();
         let mut th = test_helper(mem_dev, &guest_mem);
-        th.device().update_requested_size(1024);
+        th.device().update_requested_size(1024).unwrap();
         let addr = th.device().guest_address().unchecked_add(1);
-
-        let state_count = METRICS.state_count.count();
-        let state_fails = METRICS.state_fails.count();
 
         let resp = emulate_request(
             &mut th,
@@ -1288,16 +1392,16 @@ mod tests {
         );
         assert!(resp.is_error());
 
-        assert_eq!(METRICS.state_count.count(), state_count + 1);
-        assert_eq!(METRICS.state_fails.count(), state_fails + 1);
+        assert_eq!(th.device().metrics.state_count.count(), 1);
+        assert_eq!(th.device().metrics.state_fails.count(), 1);
     }
 
     #[test]
     fn test_invalid_range_zero_blocks() {
-        let mut mem_dev = default_virtio_mem();
+        let mem_dev = default_virtio_mem();
         let guest_mem = mem_dev.vm.guest_memory().clone();
         let mut th = test_helper(mem_dev, &guest_mem);
-        th.device().update_requested_size(1024);
+        th.device().update_requested_size(1024).unwrap();
         let addr = th.device().guest_address();
 
         let resp = emulate_request(
@@ -1310,10 +1414,10 @@ mod tests {
 
     #[test]
     fn test_invalid_range_out_of_bounds() {
-        let mut mem_dev = default_virtio_mem();
+        let mem_dev = default_virtio_mem();
         let guest_mem = mem_dev.vm.guest_memory().clone();
         let mut th = test_helper(mem_dev, &guest_mem);
-        th.device().update_requested_size(4);
+        th.device().update_requested_size(4).unwrap();
         let addr = th.device().guest_address();
 
         let resp = emulate_request(
@@ -1329,12 +1433,9 @@ mod tests {
 
     #[test]
     fn test_unsupported_request() {
-        let mut mem_dev = default_virtio_mem();
+        let mem_dev = default_virtio_mem();
         let guest_mem = mem_dev.vm.guest_memory().clone();
         let mut th = test_helper(mem_dev, &guest_mem);
-
-        let queue_event_count = METRICS.queue_event_count.count();
-        let queue_event_fails = METRICS.queue_event_fails.count();
 
         th.add_desc_chain(
             MEM_QUEUE,
@@ -1349,7 +1450,7 @@ mod tests {
             .unwrap();
         assert_eq!(th.emulate_for_msec(100).unwrap(), 1);
 
-        assert_eq!(METRICS.queue_event_count.count(), queue_event_count + 1);
-        assert_eq!(METRICS.queue_event_fails.count(), queue_event_fails + 1);
+        assert_eq!(th.device().metrics.queue_event_count.count(), 1);
+        assert_eq!(th.device().metrics.queue_event_fails.count(), 1);
     }
 }

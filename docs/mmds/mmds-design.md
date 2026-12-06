@@ -156,15 +156,26 @@ one from the MMDS network stack associated with the current network device.
 
 #### Security Considerations
 
-Operators should not rely on the MMDS network stack to filter packets with the
-MMDS IP as the destination from the guest's outbound traffic. As stated in our
-[threat model](../design.md#threat-containment), guest traffic should be treated
-as untrusted, and firewall rules should be put in place at the host-level to
-prevent guests from accessing restricted IPv4 addresses on the host.
+> [!NOTE]
+>
+> Operators should not rely on the MMDS network stack to filter packets with the
+> MMDS IP as the destination from the guest's outbound traffic. As stated in our
+> [threat model](../design.md#threat-containment), guest traffic should be
+> treated as untrusted, and firewall rules should be put in place at the
+> host-level to prevent guests from accessing restricted IPv4 addresses on the
+> host.
+>
+> Example rules for dropping host IMDS-bound packets may be seen in our
+> [production host setup](../prod-host-setup.md#filtering-guest-egress-network-traffic)
+> documentation.
 
-Example rules for dropping host IMDS-bound packets may be seen in our
-[production host setup](../prod-host-setup.md#filtering-guest-egress-network-traffic)
-documentation.
+> [!NOTE]
+>
+> Operators should not rely on the network interface's TX rate limiter to bound
+> guest traffic to MMDS. Frames handled by the MMDS network stack never reach
+> the TAP device, so they use no host network resources and are not charged to
+> the TX rate limiter. The CPU time Firecracker spends processing them can be
+> bounded with a [CPU quota](../design.md#cgroups-and-quotas) instead.
 
 ### TCP handler
 
@@ -193,14 +204,27 @@ handler):
 1. Invoke the receive functionality of the inner connection object, and append
    any new data to the receive buffer.
 1. If no response is currently pending, attempt to identify the end of the first
-   request in the receive buffer. If no such boundary can be found, and the
-   buffer is full, reset the inner connection (which also causes the endpoint
-   itself to be subsequently removed) because the guest exceeded the maximum
-   allowed request size.
+   request in the receive buffer: read its request line, then its header lines
+   until the first empty line, as MMDS requests have no body. Framing does not
+   inspect bytes belonging to the next request. Lines must end with CRLF; a lone
+   CR or LF makes the request one that cannot be parsed (see below). So does any
+   header that could make another HTTP implementation expect a body: a
+   `Transfer-Encoding`, a `Content-Length` other than a single
+   `Content-Length: 0`, or a header name that is not an HTTP token. If no such
+   boundary can be found, and the buffer is full, reset the inner connection
+   (which also causes the endpoint itself to be subsequently removed) because
+   the guest exceeded the maximum allowed request size.
 1. If no response is pending, and we can identify a request in the receive
    buffer, parse it, free up the associated buffer space (also update the
    connection receive window), and build an HTTP response, which becomes the
    current pending response.
+1. If the request cannot be parsed, the error response becomes the pending
+   response instead, and nothing else received on the connection is ever parsed:
+   the bytes that follow could belong to the malformed request, such as a body
+   it declared. The endpoint discards them (still updating the receive window,
+   so a guest sending a body does not stall on a zero window), and closes the
+   connection once the error response has been acknowledged. If the guest still
+   sends data after the endpoint's FIN, the connection is reset.
 1. If a FIN segment was received, and there's no pending response, call `close`
    on the inner connection. If a valid RST is received at any time, mark the
    endpoint for removal.

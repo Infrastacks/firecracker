@@ -3,14 +3,20 @@
 """Integration tests for Firecracker's huge pages support"""
 
 import signal
-import time
 
 import pytest
 
 from framework import utils
-from framework.microvm import HugePagesConfig
+from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
 from framework.properties import global_props
 from framework.utils_ftrace import ftrace_events
+from framework.utils_hugepages import HugePagesConfig
+from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
+
+pytestmark = [
+    pin_vm_backend(VM_BACKEND_KVM),
+    pin_guest_kernel(GUEST_KERNEL_DEFAULT),
+]
 
 
 def check_hugetlbfs_in_use(pid: int, allocation_name: str):
@@ -55,21 +61,21 @@ def check_hugetlbfs_in_use(pid: int, allocation_name: str):
     assert kernel_page_size_kib > 4
 
 
-def test_hugetlbfs_boot(uvm_plain):
+def test_hugetlbfs_boot(uvm):
     """Tests booting a microvm with guest memory backed by 2MB hugetlbfs pages"""
 
-    uvm_plain.spawn()
-    uvm_plain.basic_config(huge_pages=HugePagesConfig.HUGETLBFS_2MB, mem_size_mib=128)
-    uvm_plain.add_net_iface()
-    uvm_plain.start()
+    uvm.spawn()
+    uvm.basic_config(huge_pages=HugePagesConfig.HUGETLBFS_2MB, mem_size_mib=128)
+    uvm.add_net_iface()
+    uvm.start()
 
     check_hugetlbfs_in_use(
-        uvm_plain.firecracker_pid,
+        uvm.firecracker_pid,
         "/anon_hugepage",
     )
 
 
-def test_hugetlbfs_snapshot(microvm_factory, uvm_plain, snapshot_type):
+def test_hugetlbfs_snapshot(microvm_factory, uvm, snapshot_type):
     """
     Test hugetlbfs snapshot restore via uffd
 
@@ -78,7 +84,7 @@ def test_hugetlbfs_snapshot(microvm_factory, uvm_plain, snapshot_type):
     """
 
     ### Create Snapshot ###
-    vm = uvm_plain
+    vm = uvm
     vm.memory_monitor = None
     vm.spawn()
     vm.basic_config(
@@ -103,10 +109,58 @@ def test_hugetlbfs_snapshot(microvm_factory, uvm_plain, snapshot_type):
     check_hugetlbfs_in_use(vm.firecracker_pid, "/anon_hugepage")
 
 
+@pytest.mark.parametrize(
+    ("source_huge_pages", "restore_huge_pages", "uffd_handler_name"),
+    [
+        (HugePagesConfig.NONE, HugePagesConfig.HUGETLBFS_2MB, "on_demand"),
+        (HugePagesConfig.HUGETLBFS_2MB, HugePagesConfig.NONE, None),
+        (HugePagesConfig.NONE, HugePagesConfig.TRANSPARENT, "on_demand"),
+    ],
+)
+def test_snapshot_huge_pages_override(
+    microvm_factory,
+    uvm,
+    snapshot_type,
+    source_huge_pages,
+    restore_huge_pages,
+    uffd_handler_name,
+):
+    """Restore snapshots using a different huge-page configuration."""
+    vm = uvm
+    vm.memory_monitor = None
+    vm.spawn()
+    vm.basic_config(
+        huge_pages=source_huge_pages,
+        mem_size_mib=128,
+        track_dirty_pages=snapshot_type.needs_dirty_page_tracking,
+    )
+    vm.add_net_iface()
+    vm.start()
+    snapshot = vm.make_snapshot(snapshot_type)
+    vm.kill()
+
+    vm = microvm_factory.build()
+    vm.spawn()
+    vm.restore_from_snapshot(
+        snapshot,
+        resume=True,
+        huge_pages=restore_huge_pages,
+        uffd_handler_name=uffd_handler_name,
+    )
+
+    assert vm.api.machine_config.get().json()["huge_pages"] == restore_huge_pages
+    vm.ssh.check_output("true")
+    if restore_huge_pages == HugePagesConfig.HUGETLBFS_2MB:
+        check_hugetlbfs_in_use(vm.firecracker_pid, "/anon_hugepage")
+
+
 @pytest.mark.parametrize("huge_pages", HugePagesConfig)
+# Counts KVM exits through the host-wide kvm tracepoints, which other VMs would
+# add to.
+@pytest.mark.serial
 def test_ept_violation_count(
     microvm_factory,
-    uvm_plain,
+    uvm,
     metrics,
     huge_pages,
 ):
@@ -116,7 +170,7 @@ def test_ept_violation_count(
     """
 
     ### Create Snapshot ###
-    vm = uvm_plain
+    vm = uvm
     vm.memory_monitor = None
     vm.spawn()
     vm.basic_config(huge_pages=huge_pages, mem_size_mib=256)
@@ -132,15 +186,9 @@ def test_ept_violation_count(
     )
 
     # Wait for microvm to boot. Then spawn fast_page_fault_helper to setup an environment where we can trigger
-    # a lot of fast_page_faults after restoring the snapshot.
-    vm.ssh.check_output(
-        "nohup /usr/local/bin/fast_page_fault_helper >/dev/null 2>&1 </dev/null &"
-    )
-
-    _, pid, _ = vm.ssh.check_output("pidof fast_page_fault_helper")
-
-    # Give the helper time to initialize
-    time.sleep(5)
+    # a lot of fast_page_faults after restoring the snapshot. This blocks until the helper has touched its
+    # memory and is waiting in sigwait.
+    pid = utils.start_fast_page_fault_helper(vm.ssh)
 
     snapshot = vm.snapshot_full()
 
@@ -158,8 +206,8 @@ def test_ept_violation_count(
         # Verify if guest can run commands, and also wake up the fast page fault helper to trigger page faults.
         vm.ssh.check_output(f"kill -s {signal.SIGUSR1} {pid}")
 
-        # Give the helper time to touch all its pages
-        time.sleep(5)
+        # Wait for the helper to touch all its pages and exit.
+        utils.wait_for_fast_page_fault_helper_output(vm.ssh, pid)
 
         if global_props.cpu_architecture == "x86_64":
             trace_entry = "reason EPT_VIOLATION"

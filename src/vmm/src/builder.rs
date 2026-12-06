@@ -5,6 +5,7 @@
 
 use std::fmt::Debug;
 use std::io;
+use std::os::unix::io::AsRawFd;
 #[cfg(feature = "gdb")]
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,7 @@ use linux_loader::cmdline::Cmdline as LoaderKernelCmdline;
 use userfaultfd::Uffd;
 use utils::time::TimestampUs;
 use vm_allocator::AllocPolicy;
-use vm_memory::GuestAddress;
+use vm_memory::{GuestAddress, GuestMemoryBackend};
 
 #[cfg(target_arch = "aarch64")]
 use crate::Vcpu;
@@ -24,12 +25,12 @@ use crate::construct_kvm_mpidrs;
 use crate::cpu_config::templates::{GetCpuTemplate, GetCpuTemplateError, GuestConfigError};
 #[cfg(target_arch = "x86_64")]
 use crate::device_manager;
-use crate::device_manager::pci_mngr::PciManagerError;
 use crate::device_manager::{
     AttachDeviceError, DeviceManager, DeviceManagerCreateError, DeviceManagerPersistError,
     DeviceRestoreArgs,
 };
 use crate::devices::virtio::balloon::Balloon;
+use crate::devices::virtio::block::BlockError;
 use crate::devices::virtio::block::device::Block;
 use crate::devices::virtio::device::VirtioDevice;
 use crate::devices::virtio::mem::{VIRTIO_MEM_DEFAULT_SLOT_SIZE_MIB, VirtioMem};
@@ -43,28 +44,42 @@ use crate::initrd::{InitrdConfig, InitrdError};
 use crate::logger::debug;
 #[cfg(target_arch = "aarch64")]
 use crate::logger::warn;
+use crate::mem_backend::Handshake;
 use crate::persist::{MicrovmState, MicrovmStateError};
-use crate::resources::VmResources;
+use crate::resources::{ResourcesError, VmResources};
 use crate::seccomp::BpfThreadMap;
 use crate::snapshot::Persist;
-use crate::utils::mib_to_bytes;
+use crate::utils::{u32_mib_to_bytes, u64_to_usize};
+use crate::vmm_config::boot_source::{
+    DEFAULT_KERNEL_CMDLINE, append_root_device_cmdline, build_cmdline,
+};
+use crate::vmm_config::device_passthrough::DevicePassthroughConfig;
 use crate::vmm_config::instance_info::{InstanceInfo, VmState};
-use crate::vmm_config::machine_config::MachineConfigError;
+use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError};
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
-use crate::vmm_config::pmem::PmemConfig;
+use crate::vmm_config::snapshot::MemBackendType;
 use crate::vstate::kvm::{Kvm, KvmError};
 use crate::vstate::memory::GuestRegionMmap;
 #[cfg(target_arch = "aarch64")]
 use crate::vstate::resources::ResourceAllocator;
 use crate::vstate::vcpu::VcpuError;
-use crate::vstate::vm::{KvmVm, Vm, VmError};
+use crate::vstate::vm::{KvmVm, MAX_SUPPORTED_KVM_VCPUS, Vm, VmError};
 use crate::{EventManager, Vmm, VmmError};
 
 /// Errors associated with starting the instance.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum StartMicrovmError {
+    /// Incompatible device configuration: {0}
+    IncompatibleDeviceConfiguration(#[from] ResourcesError),
     /// Unable to attach block device to Vmm: {0}
     AttachBlockDevice(io::Error),
+    /// The number of vCPUs ({requested}) exceeds the maximum for a KVM microVM ({max}).
+    TooManyVcpus {
+        /// Requested vCPU count from the machine config.
+        requested: u16,
+        /// Maximum vCPUs supported by a KVM microVM.
+        max: u16,
+    },
     /// Could not attach device: {0}
     AttachDevice(#[from] AttachDeviceError),
     /// System configuration error: {0}
@@ -77,13 +92,11 @@ pub enum StartMicrovmError {
     CreateNetDevice(crate::devices::virtio::net::NetError),
     /// Cannot create pmem device: {0}
     CreatePmemDevice(#[from] crate::devices::virtio::pmem::device::PmemError),
-    /// Cannot create RateLimiter: {0}
-    CreateRateLimiter(io::Error),
     /// Error creating legacy device: {0}
     #[cfg(target_arch = "x86_64")]
     CreateLegacyDevice(device_manager::legacy::LegacyDeviceError),
-    /// Error enabling PCIe support: {0}
-    EnablePciDevices(#[from] PciManagerError),
+    /// Enclave builder error: {0}
+    Enclave(#[from] crate::nitro_enclave::enclave_builder::EnclaveBuilderError),
     /// Error enabling pvtime on vcpu: {0}
     #[cfg(target_arch = "aarch64")]
     EnablePVTime(crate::arch::VcpuArchError),
@@ -101,6 +114,8 @@ pub enum StartMicrovmError {
     Kvm(#[from] KvmError),
     /// Cannot load command line string: {0}
     LoadCommandline(linux_loader::loader::Error),
+    /// Cannot hand guest memory to the memory backend: {0}
+    MemBackend(crate::mem_backend::HandshakeError),
     /// Cannot start microvm without kernel configuration.
     MissingKernelConfig,
     /// Cannot start microvm without guest mem_size config.
@@ -111,8 +126,12 @@ pub enum StartMicrovmError {
     NetDeviceNotConfigured,
     /// Cannot open the block device backing file: {0}
     OpenBlockDevice(io::Error),
+    /// Failed to spawn the block worker thread: {0}
+    SpawnBlockWorker(BlockError),
     /// Cannot restore microvm state: {0}
     RestoreMicrovmState(MicrovmStateError),
+    /// Cannot resume the vCPUs of the built microVM: {0}
+    Resume(VmmError),
     /// Cannot set vm resources: {0}
     SetVmResources(MachineConfigError),
     /// Cannot create the entropy device: {0}
@@ -122,7 +141,7 @@ pub enum StartMicrovmError {
     /// Error starting GDB debug session: {0}
     #[cfg(feature = "gdb")]
     GdbServer(gdb::target::GdbTargetError),
-    /// Error cloning Vcpu fds
+    /// Error cloning Vcpu fds: {0}
     #[cfg(feature = "gdb")]
     VcpuFdCloneError(#[from] crate::vstate::vcpu::CopyKvmFdError),
     /// Error with the KvmVm object: {0}
@@ -135,6 +154,19 @@ impl std::convert::From<linux_loader::cmdline::Error> for StartMicrovmError {
     fn from(err: linux_loader::cmdline::Error) -> StartMicrovmError {
         StartMicrovmError::KernelCmdline(err.to_string())
     }
+}
+
+/// Validate the configured vCPU count against the KVM microVM limit and return
+/// it as a `u8` for the KVM vCPU-creation path.
+fn kvm_vcpu_count(machine_config: &MachineConfig) -> Result<u8, StartMicrovmError> {
+    if machine_config.vcpu_count > MAX_SUPPORTED_KVM_VCPUS {
+        return Err(StartMicrovmError::TooManyVcpus {
+            requested: machine_config.vcpu_count,
+            max: MAX_SUPPORTED_KVM_VCPUS,
+        });
+    }
+    Ok(u8::try_from(machine_config.vcpu_count)
+        .expect("vcpu_count validated <= MAX_SUPPORTED_KVM_VCPUS"))
 }
 
 /// Builds and starts a microVM based on the current Firecracker VmResources configuration.
@@ -150,6 +182,10 @@ pub fn build_microvm_for_boot(
 ) -> Result<Arc<Mutex<Vmm>>, StartMicrovmError> {
     // Timestamp for measuring microVM boot duration.
     let request_ts = TimestampUs::default();
+    vm_resources.validate()?;
+
+    // Reject an out-of-range vCPU count before doing any work for the boot.
+    let vcpu_count = kvm_vcpu_count(&vm_resources.machine_config)?;
 
     let boot_config = vm_resources
         .boot_source
@@ -157,13 +193,17 @@ pub fn build_microvm_for_boot(
         .as_ref()
         .ok_or(StartMicrovmError::MissingKernelConfig)?;
 
-    let guest_memory = vm_resources
+    let (guest_memory, mut memfd_backing) = vm_resources
         .allocate_guest_memory()
         .map_err(StartMicrovmError::GuestMemory)?;
 
     // Clone the command-line so that a failed boot doesn't pollute the original.
+    // If the user didn't provide boot_args, use the KVM-specific default.
     #[allow(unused_mut)]
-    let mut boot_cmdline = boot_config.cmdline.clone();
+    let mut boot_cmdline = match boot_config.cmdline.clone() {
+        Some(cmdline) => cmdline,
+        None => build_cmdline(DEFAULT_KERNEL_CMDLINE)?,
+    };
 
     let cpu_template = vm_resources
         .machine_config
@@ -174,7 +214,6 @@ pub fn build_microvm_for_boot(
     // Set up KVM VM and register memory regions.
     // Build custom CPU config if a custom template is provided.
     let mut vm = KvmVm::new(kvm)?;
-    let mut vcpus = vm.create_vcpus(vm_resources.machine_config.vcpu_count)?;
     vm.register_dram_memory_regions(guest_memory)?;
 
     // Allocate memory as soon as possible to make hotpluggable memory available to all consumers,
@@ -182,11 +221,15 @@ pub fn build_microvm_for_boot(
     let virtio_mem_addr = if let Some(memory_hotplug) = &vm_resources.memory_hotplug {
         let addr = allocate_virtio_mem_address(&vm, memory_hotplug.total_size_mib)?;
         let hotplug_memory_region = vm_resources
-            .allocate_memory_region(addr, mib_to_bytes(memory_hotplug.total_size_mib))
+            .allocate_memory_region(
+                addr,
+                u64_to_usize(u32_mib_to_bytes(memory_hotplug.total_size_mib)),
+                memfd_backing.as_mut(),
+            )
             .map_err(StartMicrovmError::GuestMemory)?;
         vm.register_hotpluggable_memory_region(
             hotplug_memory_region,
-            mib_to_bytes(memory_hotplug.slot_size_mib),
+            u64_to_usize(u32_mib_to_bytes(memory_hotplug.slot_size_mib)),
         )?;
         Some(addr)
     } else {
@@ -196,21 +239,32 @@ pub fn build_microvm_for_boot(
     let kvm_vm = Arc::new(vm);
     let vm = Vm::Kvm(kvm_vm.clone());
 
+    let pmem_devices = vm_resources
+        .pmem
+        .configs
+        .iter()
+        .map(|config| Pmem::new(kvm_vm.clone(), config.clone()))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // All memslots are registered by now, see `create_vcpus`.
+    let mut vcpus = kvm_vm.create_vcpus(vcpu_count)?;
+
     let mut device_manager = DeviceManager::new(
         event_manager,
         kvm_vm.vcpus_exit_evt(),
         &kvm_vm,
         vm_resources.serial_out_path.as_ref(),
         vm_resources.serial_rate_limiter(),
+        vm_resources.pci_enabled,
+        vm_resources.machine_config.pcie_hotplug_ports,
+        seccomp_filters.get("blk_worker").cloned(),
     )?;
 
     let guest_memory = kvm_vm.guest_memory();
     let entry_point = load_kernel(&boot_config.kernel_file, guest_memory)?;
     let initrd = InitrdConfig::from_config(boot_config, guest_memory)?;
 
-    if vm_resources.pci_enabled {
-        device_manager.enable_pci(&kvm_vm)?;
-    } else {
+    if !vm_resources.pci_enabled {
         boot_cmdline.insert("pci", "off")?;
     }
 
@@ -249,7 +303,7 @@ pub fn build_microvm_for_boot(
         &mut device_manager,
         &vm,
         &mut boot_cmdline,
-        &vm_resources.pmem.configs,
+        pmem_devices,
         event_manager,
     )?;
 
@@ -285,6 +339,12 @@ pub fn build_microvm_for_boot(
         )?;
     }
 
+    attach_vfio_devices(
+        &mut device_manager,
+        &vm,
+        &vm_resources.device_passthrough.configs,
+    )?;
+
     #[cfg(target_arch = "aarch64")]
     device_manager.attach_legacy_devices_aarch64(
         &kvm_vm,
@@ -293,6 +353,8 @@ pub fn build_microvm_for_boot(
         vm_resources.serial_out_path.as_ref(),
         vm_resources.serial_rate_limiter(),
     )?;
+
+    device_manager.attach_root_ports(&kvm_vm)?;
 
     device_manager.attach_vmgenid_device(&kvm_vm)?;
     device_manager.attach_vmclock_device(&kvm_vm)?;
@@ -309,7 +371,8 @@ pub fn build_microvm_for_boot(
         &kvm_vm,
         &mut device_manager,
         vcpus.as_mut(),
-        &vm_resources.machine_config,
+        vcpu_count,
+        vm_resources.machine_config.smt,
         &cpu_template,
         entry_point,
         &initrd,
@@ -323,6 +386,7 @@ pub fn build_microvm_for_boot(
         shutdown_exit_code: None,
         vm,
         device_manager,
+        can_create_diff_snapshots: true,
     };
     let vmm = Arc::new(Mutex::new(vmm));
 
@@ -354,16 +418,27 @@ pub fn build_microvm_for_boot(
         debug!("No GDB socket provided not starting gdb server.");
     }
 
-    // Load seccomp filters for the VMM thread.
-    // Execution panics if filters cannot be loaded, use --no-seccomp if skipping filters
-    // altogether is the desired behaviour.
-    // Keep this as the last step before resuming vcpus.
-    crate::seccomp::apply_filter(
-        seccomp_filters
-            .get("vmm")
-            .ok_or_else(|| StartMicrovmError::MissingSeccompFilters("vmm".to_string()))?,
-    )
-    .map_err(VmmError::SeccompFilters)?;
+    // Hand guest memory to the memory backend, if one is configured, with the memfd as the only
+    // fd: there is nothing to populate on a boot. This is the last step of the build that can
+    // fail: a boot failing after the handshake would leave the backend with the memfd of a
+    // microVM that never runs, and a retried `InstanceStart` would send it a second one. Only
+    // resuming the vCPUs follows, and the API does not allow a retry when that fails.
+    if let Some(mem_backend) = &vm_resources.machine_config.mem_backend {
+        assert_eq!(
+            mem_backend.backend_type,
+            MemBackendType::SharedMemfd,
+            "only SharedMemfd is accepted as the memory backend of a boot"
+        );
+        let backing = memfd_backing
+            .as_ref()
+            .expect("memory is memfd-backed when a memory backend is configured");
+        Handshake::new(
+            kvm_vm.guest_memory().iter().map(|region| &region.inner),
+            vm_resources.machine_config.huge_pages,
+        )
+        .send(&mem_backend.backend_path, &[backing.file.as_raw_fd()])
+        .map_err(StartMicrovmError::MemBackend)?;
+    }
 
     event_manager.add_subscriber(vmm.clone());
 
@@ -388,7 +463,10 @@ pub fn build_and_boot_microvm(
     debug!("event_end: build microvm for boot");
     // The vcpus start off in the `Paused` state, let them run.
     debug!("event_start: boot microvm");
-    vmm.lock().unwrap().resume_vm()?;
+    vmm.lock()
+        .unwrap()
+        .resume_vm()
+        .map_err(StartMicrovmError::Resume)?;
     debug!("event_end: boot microvm");
     Ok(vmm)
 }
@@ -396,6 +474,8 @@ pub fn build_and_boot_microvm(
 /// Error type for [`build_microvm_from_snapshot`].
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum BuildMicrovmFromSnapshotError {
+    /// Incompatible device configuration: {0}
+    IncompatibleDeviceConfiguration(#[from] ResourcesError),
     /// Failed to create microVM and vCPUs: {0}
     CreateMicrovmAndVcpus(#[from] StartMicrovmError),
     /// Could not access KVM: {0}
@@ -420,14 +500,45 @@ pub enum BuildMicrovmFromSnapshotError {
     StartVcpus(#[from] crate::StartVcpusError),
     /// Failed to restore vCPUs: {0}
     RestoreVcpus(#[from] VcpuError),
-    /// Failed to apply VMM secccomp filter as none found.
-    MissingVmmSeccompFilters,
-    /// Failed to apply VMM secccomp filter: {0}
-    SeccompFiltersInternal(#[from] crate::seccomp::InstallationError),
     /// Failed to restore devices: {0}
     RestoreDevices(#[from] DeviceManagerPersistError),
     /// clock_realtime is not supported on aarch64.
     UnsupportedClockRealtime,
+}
+
+/// Align restored TSC offsets before starting any vCPU threads.
+#[cfg(target_arch = "x86_64")]
+fn synchronize_tsc_offsets(vcpus: &[crate::Vcpu]) {
+    let reference = vcpus
+        .first()
+        .expect("TSC synchronization requires at least one vCPU");
+    // KVM_VCPU_TSC_OFFSET is supported since Linux 5.16 (commit 828ca89628bf).
+    // Probe the attribute to keep restore best-effort on older hosts.
+    if !reference.kvm_vcpu.supports_tsc_offset_attr() {
+        crate::logger::debug!("KVM does not support TSC offset synchronization");
+        return;
+    }
+    let offset = match reference.kvm_vcpu.get_tsc_offset() {
+        Ok(offset) => offset,
+        Err(err) => {
+            crate::logger::warn!("Failed to read vCPU 0 TSC offset: {err}");
+            return;
+        }
+    };
+
+    let mut synchronized = true;
+    for vcpu in vcpus {
+        if let Err(err) = vcpu.kvm_vcpu.set_tsc_offset(offset) {
+            crate::logger::warn!(
+                "Failed to synchronize vCPU {} TSC offset: {err}",
+                vcpu.kvm_vcpu.index
+            );
+            synchronized = false;
+        }
+    }
+    if synchronized {
+        crate::logger::debug!("Synchronized all vCPU TSC offsets to {offset}");
+    }
 }
 
 /// Builds and starts a microVM based on the provided MicrovmState.
@@ -447,6 +558,10 @@ pub fn build_microvm_from_snapshot(
 ) -> Result<Arc<Mutex<Vmm>>, BuildMicrovmFromSnapshotError> {
     // Build Vmm.
     debug!("event_start: build microvm from snapshot");
+    vm_resources.validate()?;
+
+    // Reject an out-of-range vCPU count before doing any work for the restore.
+    let vcpu_count = kvm_vcpu_count(&vm_resources.machine_config)?;
 
     let kvm = Kvm::new(microvm_state.kvm_state.kvm_cap_modifiers.clone())
         .map_err(StartMicrovmError::Kvm)?;
@@ -454,11 +569,18 @@ pub fn build_microvm_from_snapshot(
     // Build custom CPU config if a custom template is provided.
     let mut vm = KvmVm::new(kvm).map_err(StartMicrovmError::KvmVm)?;
 
-    let mut vcpus = vm
-        .create_vcpus(vm_resources.machine_config.vcpu_count)
-        .map_err(StartMicrovmError::KvmVm)?;
-
     vm.restore_memory_regions(guest_memory, &microvm_state.vm_state.memory)
+        .map_err(StartMicrovmError::KvmVm)?;
+    vm.set_uffd(uffd);
+
+    let kvm_vm = Arc::new(vm);
+    let pmem_devices = microvm_state
+        .device_states
+        .restore_pmem_devices(&kvm_vm, kvm_vm.guest_memory())?;
+
+    // All memslots are registered by now, see `create_vcpus`.
+    let mut vcpus = kvm_vm
+        .create_vcpus(vcpu_count)
         .map_err(StartMicrovmError::KvmVm)?;
 
     #[cfg(target_arch = "x86_64")]
@@ -483,6 +605,12 @@ pub fn build_microvm_from_snapshot(
             .map_err(BuildMicrovmFromSnapshotError::RestoreVcpus)?;
     }
 
+    // Restoring TSC MSRs separately can leave different offsets on each vCPU.
+    // Preserve vCPU0's restored timeline while preventing time from going backwards
+    // when the guest migrates between vCPUs.
+    #[cfg(target_arch = "x86_64")]
+    synchronize_tsc_offsets(&vcpus);
+
     #[cfg(target_arch = "aarch64")]
     {
         if clock_realtime {
@@ -490,19 +618,16 @@ pub fn build_microvm_from_snapshot(
         }
         let mpidrs = construct_kvm_mpidrs(&microvm_state.vcpu_states);
         // Restore kvm vm state.
-        vm.restore_state(&mpidrs, &microvm_state.vm_state)?;
+        kvm_vm.restore_state(&mpidrs, &microvm_state.vm_state)?;
     }
 
     // Restore kvm vm state.
     #[cfg(target_arch = "x86_64")]
-    vm.restore_state(&microvm_state.vm_state, clock_realtime)?;
+    kvm_vm.restore_state(&microvm_state.vm_state, clock_realtime)?;
 
     // Restore the boot source config paths.
     vm_resources.boot_source.config = microvm_state.vm_info.boot_source;
 
-    vm.set_uffd(uffd);
-
-    let kvm_vm = Arc::new(vm);
     let vm = Vm::Kvm(kvm_vm.clone());
 
     // Restore devices states.
@@ -516,6 +641,8 @@ pub fn build_microvm_from_snapshot(
         vm_resources,
         instance_id: &instance_info.id,
         vcpus_exit_evt: kvm_vm.vcpus_exit_evt(),
+        blk_worker_filter: seccomp_filters.get("blk_worker").cloned(),
+        pmem_devices,
     };
     #[allow(unused_mut)]
     let mut device_manager =
@@ -528,6 +655,7 @@ pub fn build_microvm_from_snapshot(
         shutdown_exit_code: None,
         vm,
         device_manager,
+        can_create_diff_snapshots: true,
     };
 
     // Move vcpus to their own threads and start their state machine in the 'Paused' state.
@@ -543,13 +671,6 @@ pub fn build_microvm_from_snapshot(
     vmm.lock().unwrap().instance_info.state = VmState::Paused;
     event_manager.add_subscriber(vmm.clone());
 
-    // Load seccomp filters for the VMM thread.
-    // Keep this as the last step of the building process.
-    crate::seccomp::apply_filter(
-        seccomp_filters
-            .get("vmm")
-            .ok_or(BuildMicrovmFromSnapshotError::MissingVmmSeccompFilters)?,
-    )?;
     debug!("event_end: build microvm from snapshot");
 
     Ok(vmm)
@@ -613,7 +734,7 @@ fn attach_entropy_device(
         .id()
         .to_string();
 
-    device_manager.attach_virtio_device(
+    device_manager.attach_boot_virtio_device(
         vm,
         id,
         entropy_device.clone(),
@@ -625,18 +746,30 @@ fn attach_entropy_device(
 
 fn allocate_virtio_mem_address(
     vm: &KvmVm,
-    total_size_mib: usize,
+    total_size_mib: u32,
 ) -> Result<GuestAddress, StartMicrovmError> {
     let addr = vm
         .resource_allocator()
         .past_mmio64_memory
         .allocate(
-            mib_to_bytes(total_size_mib) as u64,
-            mib_to_bytes(VIRTIO_MEM_DEFAULT_SLOT_SIZE_MIB) as u64,
+            u32_mib_to_bytes(total_size_mib),
+            u32_mib_to_bytes(VIRTIO_MEM_DEFAULT_SLOT_SIZE_MIB),
             AllocPolicy::FirstMatch,
         )?
         .start();
     Ok(GuestAddress(addr))
+}
+
+fn attach_vfio_devices(
+    device_manager: &mut DeviceManager,
+    vm: &Vm,
+    configs: &[DevicePassthroughConfig],
+) -> Result<(), StartMicrovmError> {
+    let kvm_vm = vm.as_kvm().ok_or(AttachDeviceError::NotSupported)?;
+    for config in configs.iter() {
+        device_manager.attach_vfio_device(kvm_vm, config.clone())?;
+    }
+    Ok(())
 }
 
 fn attach_virtio_mem_device(
@@ -663,7 +796,7 @@ fn attach_virtio_mem_device(
     ));
 
     let id = virtio_mem.lock().expect("Poisoned lock").id().to_string();
-    device_manager.attach_virtio_device(
+    device_manager.attach_boot_virtio_device(
         vm,
         id,
         virtio_mem.clone(),
@@ -685,19 +818,23 @@ fn attach_block_devices<'a, I: Iterator<Item = &'a Arc<Mutex<Block>>> + Debug>(
         let (id, is_vhost_user) = {
             let locked = block.lock().expect("Poisoned lock");
             if locked.root_device() {
-                match locked.partuuid() {
-                    Some(partuuid) => cmdline.insert_str(format!("root=PARTUUID={}", partuuid))?,
-                    None => cmdline.insert_str("root=/dev/vda")?,
-                }
-                match locked.read_only() {
-                    true => cmdline.insert_str("ro")?,
-                    false => cmdline.insert_str("rw")?,
-                }
+                append_root_device_cmdline(
+                    cmdline,
+                    locked.partuuid().as_deref(),
+                    locked.read_only(),
+                )?;
             }
             (locked.id().to_string(), locked.is_vhost_user())
         };
+
+        block
+            .lock()
+            .expect("Poisoned lock")
+            .spawn_worker(device_manager.blk_worker_filter.clone())
+            .map_err(StartMicrovmError::SpawnBlockWorker)?;
+
         // The device mutex mustn't be locked here otherwise it will deadlock.
-        device_manager.attach_virtio_device(
+        device_manager.attach_boot_virtio_device(
             vm,
             id,
             block.clone(),
@@ -719,7 +856,7 @@ fn attach_net_devices<'a, I: Iterator<Item = &'a Arc<Mutex<Net>>> + Debug>(
     for net_device in net_devices {
         let id = net_device.lock().expect("Poisoned lock").id().to_string();
         // The device mutex mustn't be locked here otherwise it will deadlock.
-        device_manager.attach_virtio_device(
+        device_manager.attach_boot_virtio_device(
             vm,
             id,
             net_device.clone(),
@@ -735,23 +872,21 @@ fn attach_pmem_devices(
     device_manager: &mut DeviceManager,
     vm: &Vm,
     cmdline: &mut LoaderKernelCmdline,
-    configs: &[PmemConfig],
+    devices: Vec<Pmem>,
     event_manager: &mut EventManager,
 ) -> Result<(), StartMicrovmError> {
-    let kvm_vm = vm.as_kvm().ok_or(AttachDeviceError::NotSupported)?;
-    for (i, config) in configs.iter().enumerate() {
-        if config.root_device {
+    for (i, pmem) in devices.into_iter().enumerate() {
+        if pmem.config.root_device {
             cmdline.insert_str(format!("root=/dev/pmem{i}"))?;
-            match config.read_only {
+            match pmem.config.read_only {
                 true => cmdline.insert_str("ro")?,
                 false => cmdline.insert_str("rw")?,
             }
         }
-        let id = config.id.clone();
-        let pmem = Pmem::new(kvm_vm.clone(), config.clone())?;
+        let id = pmem.config.id.clone();
         let device = Arc::new(Mutex::new(pmem));
 
-        device_manager.attach_virtio_device(vm, id, device, cmdline, event_manager, false)?;
+        device_manager.attach_boot_virtio_device(vm, id, device, cmdline, event_manager, false)?;
     }
     Ok(())
 }
@@ -765,7 +900,14 @@ fn attach_unixsock_vsock_device(
 ) -> Result<(), AttachDeviceError> {
     let id = String::from(unix_vsock.lock().expect("Poisoned lock").id());
     // The device mutex mustn't be locked here otherwise it will deadlock.
-    device_manager.attach_virtio_device(vm, id, unix_vsock.clone(), cmdline, event_manager, false)
+    device_manager.attach_boot_virtio_device(
+        vm,
+        id,
+        unix_vsock.clone(),
+        cmdline,
+        event_manager,
+        false,
+    )
 }
 
 fn attach_balloon_device(
@@ -778,7 +920,7 @@ fn attach_balloon_device(
     let _kvm_vm = vm.as_kvm().ok_or(AttachDeviceError::NotSupported)?;
     let id = String::from(balloon.lock().expect("Poisoned lock").id());
     // The device mutex mustn't be locked here otherwise it will deadlock.
-    device_manager.attach_virtio_device(vm, id, balloon.clone(), cmdline, event_manager, false)
+    device_manager.attach_boot_virtio_device(vm, id, balloon.clone(), cmdline, event_manager, false)
 }
 
 #[cfg(test)]
@@ -788,7 +930,7 @@ pub(crate) mod tests {
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
-    use crate::device_manager::tests::default_device_manager;
+    use crate::device_manager::tests::{default_device_manager, default_device_manager_with_pci};
     use crate::devices::virtio::block::CacheType;
     use crate::devices::virtio::device::VirtioDeviceType;
     use crate::devices::virtio::rng::device::ENTROPY_DEV_ID;
@@ -797,7 +939,7 @@ pub(crate) mod tests {
     use crate::mmds::ns::MmdsNetworkStack;
     use crate::utils::mib_to_bytes;
     use crate::vmm_config::balloon::{BALLOON_DEV_ID, BalloonBuilder, BalloonDeviceConfig};
-    use crate::vmm_config::boot_source::{BootSourceConfig, DEFAULT_KERNEL_CMDLINE};
+    use crate::vmm_config::boot_source::BootSourceConfig;
     use crate::vmm_config::drive::{BlockBuilder, BlockDeviceConfig};
     use crate::vmm_config::entropy::{EntropyDeviceBuilder, EntropyDeviceConfig};
     use crate::vmm_config::machine_config::MachineConfig;
@@ -807,6 +949,29 @@ pub(crate) mod tests {
     use crate::vmm_config::vsock::{VsockBuilder, VsockDeviceConfig};
     use crate::vstate::vm::Vm;
     use crate::vstate::vm::tests::setup_vm_with_memory;
+
+    #[test]
+    fn test_kvm_vcpu_count() {
+        let with_vcpus = |vcpu_count| MachineConfig {
+            vcpu_count,
+            ..Default::default()
+        };
+
+        // At and below the KVM limit is accepted and narrows to u8.
+        assert_eq!(kvm_vcpu_count(&with_vcpus(1)).unwrap(), 1);
+        assert_eq!(
+            u16::from(kvm_vcpu_count(&with_vcpus(MAX_SUPPORTED_KVM_VCPUS)).unwrap()),
+            MAX_SUPPORTED_KVM_VCPUS
+        );
+
+        // Above the KVM limit is rejected (even though the API accepts it).
+        let over = MAX_SUPPORTED_KVM_VCPUS + 1;
+        assert!(matches!(
+            kvm_vcpu_count(&with_vcpus(over)),
+            Err(StartMicrovmError::TooManyVcpus { requested, max })
+                if requested == over && max == MAX_SUPPORTED_KVM_VCPUS
+        ));
+    }
 
     #[derive(Debug)]
     pub(crate) struct CustomBlockConfig {
@@ -835,6 +1000,49 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_synchronize_tsc_offsets() {
+        for offsets in [
+            &[-5_000_000_000_i64][..],
+            &[-5_000_000_000, 5_000_000_000][..],
+            &[5_000_000_000, 5_000_000_000][..],
+        ] {
+            let count = u8::try_from(offsets.len()).unwrap();
+            let source_vm = setup_vm_with_memory(0x1000);
+            let source_vcpus = source_vm.create_vcpus(count).unwrap();
+            if !source_vcpus[0].kvm_vcpu.supports_tsc_offset_attr() {
+                eprintln!("Skipping TSC offset synchronization: KVM attribute unavailable");
+                return;
+            }
+            let vm_state = source_vm.save_state().unwrap();
+            let states: Vec<_> = source_vcpus
+                .iter()
+                .map(|vcpu| vcpu.kvm_vcpu.save_state().unwrap())
+                .collect();
+
+            let vm = setup_vm_with_memory(0x1000);
+            let mut vcpus = vm.create_vcpus(count).unwrap();
+            for ((vcpu, state), &offset) in vcpus.iter_mut().zip(&states).zip(offsets) {
+                vcpu.kvm_vcpu.restore_state(state).unwrap();
+                // Establish exact offsets without depending on KVM's MSR-write heuristics.
+                vcpu.kvm_vcpu.set_tsc_offset(offset).unwrap();
+                assert_eq!(vcpu.kvm_vcpu.get_tsc_offset().unwrap(), offset);
+            }
+
+            synchronize_tsc_offsets(&vcpus);
+            for vcpu in &vcpus {
+                assert_eq!(vcpu.kvm_vcpu.get_tsc_offset().unwrap(), offsets[0]);
+            }
+
+            // The subsequent VM clock restore must preserve the synchronized offsets.
+            vm.restore_state(&vm_state, false).unwrap();
+            for vcpu in &vcpus {
+                assert_eq!(vcpu.kvm_vcpu.get_tsc_offset().unwrap(), offsets[0]);
+            }
+        }
+    }
+
     fn cmdline_contains(cmdline: &Cmdline, slug: &str) -> bool {
         // The following unwraps can never fail; the only way any of these methods
         // would return an `Err` is if one of the following conditions is met:
@@ -854,15 +1062,11 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn default_kernel_cmdline() -> Cmdline {
-        linux_loader::cmdline::Cmdline::try_from(
-            DEFAULT_KERNEL_CMDLINE,
-            crate::arch::CMDLINE_MAX_SIZE,
-        )
-        .unwrap()
+        build_cmdline(DEFAULT_KERNEL_CMDLINE).unwrap()
     }
 
     pub(crate) fn default_vmm() -> Vmm {
-        let mut vm = setup_vm_with_memory(mib_to_bytes(128));
+        let vm = setup_vm_with_memory(mib_to_bytes(128));
 
         let _ = vm.create_vcpus(1).unwrap();
 
@@ -873,7 +1077,41 @@ pub(crate) mod tests {
             shutdown_exit_code: None,
             vm: Vm::Kvm(Arc::new(vm)),
             device_manager: default_device_manager(),
+            can_create_diff_snapshots: true,
         }
+    }
+
+    pub(crate) fn default_vmm_with_pci() -> Vmm {
+        default_vmm_with_pci_ports(0)
+    }
+
+    pub(crate) fn default_vmm_with_pci_ports(hotplug_ports: u8) -> Vmm {
+        let vm = setup_vm_with_memory(mib_to_bytes(128));
+
+        let _ = vm.create_vcpus(1).unwrap();
+
+        let vm = Arc::new(vm);
+        let device_manager = default_device_manager_with_pci(&vm, hotplug_ports);
+
+        Vmm {
+            instance_info: InstanceInfo::default(),
+            machine_config: MachineConfig::default(),
+            boot_source_config: BootSourceConfig::default(),
+            shutdown_exit_code: None,
+            vm: Vm::Kvm(vm),
+            device_manager,
+            can_create_diff_snapshots: true,
+        }
+    }
+
+    /// A PCI-enabled test VMM with `count` root ports, so that devices can be
+    /// hot-plugged into it.
+    pub(crate) fn default_vmm_with_hotplug_ports(count: u8) -> Vmm {
+        let mut vmm = default_vmm_with_pci_ports(count);
+        vmm.device_manager
+            .attach_root_ports(vmm.vm.as_kvm().unwrap())
+            .unwrap();
+        vmm
     }
 
     pub(crate) fn insert_block_devices(
@@ -894,6 +1132,8 @@ pub(crate) mod tests {
                 cache_type: custom_block_cfg.cache_type,
 
                 is_read_only: Some(custom_block_cfg.is_read_only),
+                discard: None,
+                num_queues: None,
                 path_on_host: Some(
                     block_files
                         .last()
@@ -905,8 +1145,12 @@ pub(crate) mod tests {
                 ),
                 rate_limiter: None,
                 file_engine_type: None,
+                image_format: None,
+                blk_size: None,
+                topology: None,
 
                 socket: None,
+                dmb_size_mib: None,
             };
 
             block_dev_configs
@@ -1039,11 +1283,17 @@ pub(crate) mod tests {
             builder.build(config, false).unwrap();
         }
 
+        let kvm_vm = vmm.vm.as_kvm().unwrap();
+        let devices = builder
+            .configs
+            .iter()
+            .map(|config| Pmem::new(kvm_vm.clone(), config.clone()).unwrap())
+            .collect();
         attach_pmem_devices(
             &mut vmm.device_manager,
             &vmm.vm,
             cmdline,
-            &builder.configs,
+            devices,
             event_manager,
         )
         .unwrap();
@@ -1102,6 +1352,7 @@ pub(crate) mod tests {
             mtu: None,
             rx_rate_limiter: None,
             tx_rate_limiter: None,
+            dmb_size_mib: None,
         };
 
         let mut cmdline = default_kernel_cmdline();
@@ -1336,7 +1587,12 @@ pub(crate) mod tests {
             .device_manager
             .attach_boot_timer_device(vmm.vm.as_kvm().unwrap(), request_ts);
         res.unwrap();
-        assert!(vmm.device_manager.mmio_devices.boot_timer.is_some());
+        assert!(
+            vmm.device_manager
+                .mmio_platform_devices
+                .boot_timer
+                .is_some()
+        );
     }
 
     #[test]

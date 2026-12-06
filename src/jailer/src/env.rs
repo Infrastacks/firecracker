@@ -57,6 +57,11 @@ const DEV_URANDOM_MINOR: u32 = 9;
 const DEV_UFFD_PATH: &CStr = c"/dev/userfaultfd";
 const DEV_UFFD_MAJOR: u32 = 10;
 
+// Nitro Enclaves device. Also a misc character device with a dynamic minor.
+// The minor number is discovered at runtime from /proc/misc.
+const DEV_NE_PATH: &CStr = c"/dev/nitro_enclaves";
+const DEV_NE_MAJOR: u32 = 10;
+
 // Relevant folders inside the jail that we create or/and for which we change ownership.
 // We need /dev in order to be able to create /dev/kvm and /dev/net/tun device.
 // We need /run for the default location of the api socket.
@@ -105,12 +110,12 @@ fn clone(child_stack: *mut libc::c_void, flags: libc::c_int) -> Result<libc::c_i
 }
 
 #[derive(Debug, thiserror::Error)]
-enum UserfaultfdParseError {
+enum MiscDevParseError {
     #[error("Could not read /proc/misc: {0}")]
     ReadProcMisc(#[from] std::io::Error),
     #[error("Could not parse minor number: {0}")]
     ParseDevMinor(#[from] std::num::ParseIntError),
-    #[error("userfaultfd device not loaded")]
+    #[error("misc device not found in /proc/misc")]
     NotFound,
 }
 
@@ -131,6 +136,29 @@ pub struct Env {
     cgroup_conf: Option<CgroupConfiguration>,
     resource_limits: ResourceLimits,
     uffd_dev_minor: Option<u32>,
+    ne_dev_minor: Option<u32>,
+}
+
+/// Creates a new file owned by the given uid/gid at `dst` and writes `line`
+/// into it, plus a trailing newline.
+#[cfg(target_arch = "aarch64")]
+fn create_owned_file_with_data(
+    dst: &Path,
+    line: String,
+    uid: u32,
+    gid: u32,
+) -> Result<(), JailerError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        // `create_new` maps to `O_CREAT | O_EXCL`: fail if `dst` already exists.
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dst)
+        .map_err(|err| JailerError::Write(dst.to_path_buf(), err))?;
+    file.write_all(format!("{}\n", line).as_bytes())
+        .map_err(|err| JailerError::Write(dst.to_path_buf(), err))?;
+    fchown(&file, Some(uid), Some(gid))
+        .map_err(|err| JailerError::ChangeFileOwner(dst.to_path_buf(), err))
 }
 
 impl Env {
@@ -252,7 +280,8 @@ impl Env {
             Env::parse_resource_limits(&mut resource_limits, args)?;
         }
 
-        let uffd_dev_minor = Self::get_userfaultfd_minor_dev_number().ok();
+        let uffd_dev_minor = Self::get_misc_dev_minor_number("userfaultfd").ok();
+        let ne_dev_minor = Self::get_misc_dev_minor_number("nitro_enclaves").ok();
 
         Ok(Env {
             id: id.to_owned(),
@@ -270,6 +299,7 @@ impl Env {
             cgroup_conf,
             resource_limits,
             uffd_dev_minor,
+            ne_dev_minor,
         })
     }
 
@@ -402,21 +432,27 @@ impl Env {
         write!(pid_file, "{}", pid).map_err(|err| JailerError::Write(pid_file_path, err))
     }
 
-    fn get_userfaultfd_minor_dev_number() -> Result<u32, UserfaultfdParseError> {
+    /// Look up the minor device number of a misc device by name in /proc/misc.
+    fn get_misc_dev_minor_number(dev_name: &str) -> Result<u32, MiscDevParseError> {
         let buf = read_to_string("/proc/misc")?;
+        Self::parse_misc_dev_minor_number(&buf, dev_name)
+    }
 
+    /// Parse the contents of /proc/misc. The kernel prints each entry with
+    /// "%3i %s\n", so minor numbers below 100 are padded with leading spaces.
+    fn parse_misc_dev_minor_number(buf: &str, dev_name: &str) -> Result<u32, MiscDevParseError> {
         for line in buf.lines() {
-            let dev: Vec<&str> = line.split(' ').collect();
-            if dev.len() < 2 {
+            let mut fields = line.split_whitespace();
+            let (Some(minor), Some(name)) = (fields.next(), fields.next()) else {
                 continue;
-            }
+            };
 
-            if dev[1] == "userfaultfd" {
-                return Ok(dev[0].parse::<u32>()?);
+            if name == dev_name {
+                return Ok(minor.parse::<u32>()?);
             }
         }
 
-        Err(UserfaultfdParseError::NotFound)
+        Err(MiscDevParseError::NotFound)
     }
 
     fn mknod_and_own_dev(
@@ -519,11 +555,8 @@ impl Env {
 
     fn join_netns(path: &str) -> Result<(), JailerError> {
         // The fd backing the file will be automatically dropped at the end of the scope
-        let netns = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .map_err(|err| JailerError::FileOpen(PathBuf::from(path), err))?;
+        let netns =
+            File::open(path).map_err(|err| JailerError::FileOpen(PathBuf::from(path), err))?;
 
         // SAFETY: Safe because we are passing valid parameters.
         SyscallReturnCode(unsafe { libc::setns(netns.as_raw_fd(), libc::CLONE_NEWNET) })
@@ -551,7 +584,7 @@ impl Env {
 
     #[cfg(target_arch = "aarch64")]
     fn copy_cache_info(&self) -> Result<(), JailerError> {
-        use crate::{readln_special, to_cstring, writeln_special};
+        use crate::readln_special;
 
         const HOST_CACHE_INFO: &str = "/sys/devices/system/cpu/cpu0/cache";
         // Based on https://elixir.free-electrons.com/linux/v4.9.62/source/arch/arm64/kernel/cacheinfo.c#L29.
@@ -595,18 +628,7 @@ impl Env {
                 let jailer_cache_file = jailer_path.join(entry);
 
                 if let Ok(line) = readln_special(&host_cache_file) {
-                    writeln_special(&jailer_cache_file, line)?;
-
-                    // We now change the permissions.
-                    let dest_path_cstr = to_cstring(&jailer_cache_file)?;
-                    // SAFETY: Safe because dest_path_cstr is null-terminated.
-                    SyscallReturnCode(unsafe {
-                        libc::chown(dest_path_cstr.as_ptr(), self.uid(), self.gid())
-                    })
-                    .into_empty_result()
-                    .map_err(|err| {
-                        JailerError::ChangeFileOwner(jailer_cache_file.to_owned(), err)
-                    })?;
+                    create_owned_file_with_data(&jailer_cache_file, line, self.uid(), self.gid())?;
                 }
             }
         }
@@ -615,7 +637,7 @@ impl Env {
 
     #[cfg(target_arch = "aarch64")]
     fn copy_midr_el1_info(&self) -> Result<(), JailerError> {
-        use crate::{readln_special, to_cstring, writeln_special};
+        use crate::readln_special;
 
         const HOST_MIDR_EL1_INFO: &str = "/sys/devices/system/cpu/cpu0/regs/identification";
 
@@ -627,16 +649,10 @@ impl Env {
         let host_midr_el1_file = PathBuf::from(format!("{}/midr_el1", HOST_MIDR_EL1_INFO));
         let jailer_midr_el1_file = jailer_midr_el1_directory.join("midr_el1");
 
-        // Read and copy the MIDR_EL1 file to Jailer
+        // Read the host MIDR_EL1 value and write it into the jail, owned by
+        // the jailed uid:gid.
         let line = readln_special(&host_midr_el1_file)?;
-        writeln_special(&jailer_midr_el1_file, line)?;
-
-        // Change the permissions.
-        let dest_path_cstr = to_cstring(&jailer_midr_el1_file)?;
-        // SAFETY: Safe because `dest_path_cstr` is null-terminated.
-        SyscallReturnCode(unsafe { libc::chown(dest_path_cstr.as_ptr(), self.uid(), self.gid()) })
-            .into_empty_result()
-            .map_err(|err| JailerError::ChangeFileOwner(jailer_midr_el1_file.to_owned(), err))?;
+        create_owned_file_with_data(&jailer_midr_el1_file, line, self.uid(), self.gid())?;
 
         Ok(())
     }
@@ -708,6 +724,12 @@ impl Env {
         // Expose the device in the jailed environment.
         if let Some(minor) = self.uffd_dev_minor {
             self.mknod_and_own_dev(DEV_UFFD_PATH, DEV_UFFD_MAJOR, minor)?;
+        }
+
+        // If /dev/nitro_enclaves is present on the host, expose it in the jail.
+        // TODO: gate this behind a CLI flag instead of auto-detecting.
+        if let Some(minor) = self.ne_dev_minor {
+            self.mknod_and_own_dev(DEV_NE_PATH, DEV_NE_MAJOR, minor)?;
         }
 
         self.jailer_cpu_time_us = get_time_us(ClockType::ProcessCpu) - self.start_time_cpu_us;
@@ -1092,9 +1114,8 @@ mod tests {
         let bad_string = String::from_utf8(bad_string_bytes).unwrap();
         assert_eq!(
             format!("{}", env.setup_jailed_folder(bad_string).err().unwrap()),
-            format!(
-                "Failed to create directory \\0foo\\0: file name contained an unexpected NUL byte"
-            )
+            "Failed to create directory \\0foo\\0: file name contained an unexpected NUL byte"
+                .to_string()
         );
 
         // Error case: inaccessible path - can't be triggered with unit tests running as root.
@@ -1182,6 +1203,14 @@ mod tests {
             ));
         }
 
+        if let Some(ne_dev_minor) = env.ne_dev_minor {
+            dev_infos.push((
+                mock_dev_dir.as_path().join("nitro_enclaves-test"),
+                DEV_NE_MAJOR,
+                ne_dev_minor,
+            ));
+        }
+
         for (dev, major, minor) in dev_infos {
             // Ensure the folder where we are creating the node exists
             fs::create_dir_all(dev.parent().unwrap()).unwrap();
@@ -1200,6 +1229,44 @@ mod tests {
             assert_eq!(env.uffd_dev_minor, None);
         } else {
             assert!(env.uffd_dev_minor.is_some());
+        }
+    }
+
+    #[test]
+    fn test_parse_misc_dev_minor_number() {
+        // Same layout as the kernel's "%3i %s\n": minors below 100 are padded.
+        let buf = "200 tun\n  1 psaux\n 58 network_throughput\n257 userfaultfd\n";
+
+        assert_eq!(Env::parse_misc_dev_minor_number(buf, "tun").unwrap(), 200);
+        assert_eq!(Env::parse_misc_dev_minor_number(buf, "psaux").unwrap(), 1);
+        assert_eq!(
+            Env::parse_misc_dev_minor_number(buf, "network_throughput").unwrap(),
+            58
+        );
+        assert_eq!(
+            Env::parse_misc_dev_minor_number(buf, "userfaultfd").unwrap(),
+            257
+        );
+        assert!(matches!(
+            Env::parse_misc_dev_minor_number(buf, "kvm"),
+            Err(MiscDevParseError::NotFound)
+        ));
+        assert!(matches!(
+            Env::parse_misc_dev_minor_number("x1 broken\n", "broken"),
+            Err(MiscDevParseError::ParseDevMinor(_))
+        ));
+    }
+
+    #[test]
+    fn test_nitro_enclaves_dev() {
+        let mut mock_cgroups = MockCgroupFs::new().unwrap();
+        mock_cgroups.add_v1_mounts().unwrap();
+        let env = create_env(&mock_cgroups.proc_mounts_path);
+
+        if !Path::new(DEV_NE_PATH.to_str().unwrap()).exists() {
+            assert_eq!(env.ne_dev_minor, None);
+        } else {
+            assert!(env.ne_dev_minor.is_some());
         }
     }
 
@@ -1430,6 +1497,10 @@ mod tests {
         mock_cgroups.add_v1_mounts().unwrap();
 
         let env = create_env(&mock_cgroups.proc_mounts_path);
+
+        // Clear any leftovers from a previous run of this test, as
+        // `copy_cache_info` expects to be creating these files.
+        let _ = fs::remove_dir_all(env.chroot_dir());
 
         // Create the required chroot dir hierarchy.
         fs::create_dir_all(env.chroot_dir()).expect("Could not create dir hierarchy.");

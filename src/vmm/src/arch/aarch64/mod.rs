@@ -16,36 +16,33 @@ pub mod vcpu;
 /// Architecture specific VM state code
 pub mod vm;
 
-use std::cmp::min;
 use std::fmt::Debug;
 use std::fs::File;
 
 use linux_loader::loader::pe::PE as Loader;
 use linux_loader::loader::{Cmdline, KernelLoader};
-use vm_memory::{GuestMemoryError, GuestMemoryRegion};
+use vm_memory::{GuestMemoryBackend, GuestMemoryError, GuestMemoryRegion};
+use zerocopy::IntoBytes;
 
-use crate::arch::{BootProtocol, EntryPoint, arch_memory_regions_with_gap};
+use crate::arch::{BootProtocol, EntryPoint, arch_memory_regions_with_gap, host_kernel_version};
 use crate::cpu_config::aarch64::{CpuConfiguration, CpuConfigurationError};
 use crate::cpu_config::templates::CustomCpuTemplate;
 use crate::initrd::InitrdConfig;
-use zerocopy::IntoBytes;
-
 use crate::logger::warn;
-use crate::utils::{align_up, u64_to_usize, usize_to_u64};
-use crate::vmm_config::machine_config::MachineConfig;
+use crate::utils::{Version, u64_to_usize, usize_to_u64};
 use crate::vstate::memory::{
-    Address, Bytes, GuestAddress, GuestMemory, GuestMemoryMmap, GuestRegionType,
+    Address, Bytes, GuestAddress, GuestMemoryMmap, GuestRegionType, MemoryError,
 };
 use crate::vstate::vcpu::KvmVcpuError;
 use crate::vstate::vm::KvmVm;
-use crate::{DeviceManager, Kvm, Vcpu, VcpuConfig, logger};
+use crate::{DeviceManager, Kvm, Vcpu, VcpuConfig, align_up};
 
 /// Errors thrown while configuring aarch64 system.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum ConfigurationError {
     /// Failed to create a Flattened Device Tree for this aarch64 microVM: {0}
     SetupFDT(#[from] fdt::FdtError),
-    /// Failed to write to guest memory.
+    /// Failed to write to guest memory: {0}
     MemoryError(#[from] GuestMemoryError),
     /// Cannot copy kernel file fd
     KernelFile,
@@ -59,21 +56,18 @@ pub enum ConfigurationError {
     CacheInfo(#[from] cache_info::CacheInfoError),
 }
 
+/// Largest guest memory size the fixed DRAM window can hold.
+pub const MAX_GUEST_MEM_SIZE: usize = layout::DRAM_MEM_MAX_SIZE;
+
 /// Returns a Vec of the valid memory addresses for aarch64.
 /// See [`layout`](layout) module for a drawing of the specific memory model for this platform.
-pub fn arch_memory_regions(size: usize) -> Vec<(GuestAddress, usize)> {
+pub fn arch_memory_regions(size: usize) -> Result<Vec<(GuestAddress, usize)>, MemoryError> {
     assert!(size > 0, "Attempt to allocate guest memory of length 0");
 
-    let dram_size = min(size, layout::DRAM_MEM_MAX_SIZE);
-
-    if dram_size != size {
-        logger::warn!(
-            "Requested memory size {} exceeds architectural maximum (1022GiB). Size has been \
-             truncated to {}",
-            size,
-            dram_size
-        );
+    if size > MAX_GUEST_MEM_SIZE {
+        return Err(MemoryError::GuestMemoryTooLarge(size, MAX_GUEST_MEM_SIZE));
     }
+    let dram_size = size;
 
     let mut regions = vec![];
     if let Some((offset, remaining)) = arch_memory_regions_with_gap(
@@ -86,7 +80,7 @@ pub fn arch_memory_regions(size: usize) -> Vec<(GuestAddress, usize)> {
         regions.push((GuestAddress(offset as u64), remaining));
     }
 
-    regions
+    Ok(regions)
 }
 
 /// Configures the system for booting Linux.
@@ -96,7 +90,8 @@ pub fn configure_system_for_boot(
     vm: &KvmVm,
     device_manager: &mut DeviceManager,
     vcpus: &mut [Vcpu],
-    machine_config: &MachineConfig,
+    vcpu_count: u8,
+    smt: bool,
     cpu_template: &CustomCpuTemplate,
     entry_point: EntryPoint,
     initrd: &Option<InitrdConfig>,
@@ -109,8 +104,8 @@ pub fn configure_system_for_boot(
     let cpu_config = CpuConfiguration::apply_template(cpu_config, cpu_template);
 
     let vcpu_config = VcpuConfig {
-        vcpu_count: machine_config.vcpu_count,
-        smt: machine_config.smt,
+        vcpu_count,
+        smt,
         cpu_config,
     };
 
@@ -125,9 +120,21 @@ pub fn configure_system_for_boot(
         )?;
     }
 
-    // Override CLIDR_EL1 ctype/LoC fields on each vCPU to match the host's
-    // real cache topology. See `override_clidr` for details.
-    override_clidr(vcpus)?;
+    // Override CLIDR_EL1 ctype/LoC fields on each vCPU to match the host's real cache topology.
+    // See `override_clidr` for details.
+    //
+    // Gate the overwrite to only kernels 6.10 and newer. Before 6.10 version, KVM is
+    // unconditionally resetting ID registers on secondary vcpus on PSCI bootup. This causes
+    // secondary vcpus to have default CLIDR_EL1 value, different from the vcpu0 (which never goes
+    // through the PSCI boot up process). This difference causes the guest kernel to misconfigure
+    // its scheduling which significantly affects the performance inside the guest.
+    //
+    // Commit in 6.10 that resolves this issue:
+    // "e016333745c70c960e02b4a9b123c807669d2b22"("KVM: arm64: Only reset vCPU-scoped feature ID
+    // regs once").
+    if Version::new(6, 10, 0) <= host_kernel_version() {
+        override_clidr(vcpus)?;
+    }
 
     let vcpu_mpidr = vcpus
         .iter_mut()
@@ -224,9 +231,9 @@ pub fn get_kernel_start() -> u64 {
 
 /// Returns the memory address where the initrd could be loaded.
 pub fn initrd_load_addr(guest_mem: &GuestMemoryMmap, initrd_size: usize) -> Option<u64> {
-    let rounded_size = align_up(
+    let rounded_size = align_up!(
         usize_to_u64(initrd_size),
-        usize_to_u64(super::GUEST_PAGE_SIZE),
+        usize_to_u64(super::GUEST_PAGE_SIZE)
     );
     GuestAddress(get_fdt_addr(guest_mem))
         .checked_sub(rounded_size)
@@ -280,9 +287,9 @@ pub fn load_kernel(
 #[cfg(kani)]
 mod verification {
     use crate::arch::aarch64::layout::{
-        DRAM_MEM_MAX_SIZE, DRAM_MEM_START, FIRST_ADDR_PAST_64BITS_MMIO, MMIO64_MEM_START,
+        DRAM_MEM_START, FIRST_ADDR_PAST_64BITS_MMIO, MMIO64_MEM_START,
     };
-    use crate::arch::arch_memory_regions;
+    use crate::arch::{MAX_GUEST_MEM_SIZE, arch_memory_regions};
 
     #[kani::proof]
     #[kani::unwind(3)]
@@ -290,7 +297,9 @@ mod verification {
         let len: usize = kani::any::<usize>();
         kani::assume(len > 0);
 
-        let regions = arch_memory_regions(len);
+        kani::assume(len <= MAX_GUEST_MEM_SIZE);
+
+        let regions = arch_memory_regions(len).unwrap();
 
         for region in &regions {
             println!(
@@ -305,15 +314,9 @@ mod verification {
         assert!(regions.len() >= 1);
         assert!(regions.len() <= 2);
 
-        // The total length of all regions cannot exceed DRAM_MEM_MAX_SIZE
+        // The total length of all regions is what we requested
         let actual_len = regions.iter().map(|&(_, len)| len).sum::<usize>();
-        assert!(actual_len <= DRAM_MEM_MAX_SIZE);
-        // The total length is smaller or equal to the length we asked
-        assert!(actual_len <= len);
-        // If it's smaller, it's because we asked more than the the maximum possible.
-        if (actual_len) < len {
-            assert!(len > DRAM_MEM_MAX_SIZE);
-        }
+        assert_eq!(actual_len, len);
 
         // No region overlaps the 64-bit MMIO gap
         assert!(
@@ -354,7 +357,7 @@ mod tests {
 
     #[test]
     fn test_regions_lt_1024gb() {
-        let regions = arch_memory_regions(1usize << 29);
+        let regions = arch_memory_regions(1usize << 29).unwrap();
         assert_eq!(1, regions.len());
         assert_eq!(GuestAddress(DRAM_MEM_START), regions[0].0);
         assert_eq!(1usize << 29, regions[0].1);
@@ -362,7 +365,7 @@ mod tests {
 
     #[test]
     fn test_regions_gt_1024gb() {
-        let regions = arch_memory_regions(1usize << 41);
+        let regions = arch_memory_regions(DRAM_MEM_MAX_SIZE).unwrap();
         assert_eq!(2, regions.len());
         assert_eq!(GuestAddress(DRAM_MEM_START), regions[0].0);
         assert_eq!(MMIO64_MEM_START - DRAM_MEM_START, regions[0].1 as u64);
@@ -371,6 +374,10 @@ mod tests {
             DRAM_MEM_MAX_SIZE as u64 - MMIO64_MEM_START + DRAM_MEM_START,
             regions[1].1 as u64
         );
+        assert!(matches!(
+            arch_memory_regions(DRAM_MEM_MAX_SIZE + 1),
+            Err(MemoryError::GuestMemoryTooLarge(..))
+        ));
     }
 
     #[test]

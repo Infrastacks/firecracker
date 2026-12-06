@@ -6,11 +6,15 @@ It checks the response of the API configuration calls and the logs that show
 up in the configured logging file.
 """
 
+import json
 import re
+import socket
 from pathlib import Path
 from time import strptime
 
 import pytest
+
+from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
 
 # Array of supported log levels of the current logging system.
 # Do not change order of values inside this array as logic depends on this.
@@ -71,11 +75,12 @@ def check_log_message_format(log_str, instance_id, level, show_level, show_origi
         assert tag_level_no <= configured_level_no
 
 
-def test_api_requests_logs(uvm_plain):
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_api_requests_logs(uvm):
     """
     Test that API requests are logged.
     """
-    microvm = uvm_plain
+    microvm = uvm
     microvm.spawn(log_file=None)
     microvm.basic_config()
 
@@ -135,6 +140,27 @@ def test_api_requests_logs(uvm_plain):
     microvm.api.mmds.get()
     microvm.check_log_message('The API server received a Get request on "/mmds".')
 
+    # Paths not byte-equal to /mmds reach the MMDS handler too, and must be
+    # logged without the body as well. `///mmds//` is rejected because of the
+    # trailing empty token, but the log line is emitted before routing, so it
+    # must be redacted too. The API client cannot send such paths, so write
+    # the requests to the socket directly.
+    secret = "s3cr3t-ami-id"
+    body = json.dumps({"latest": {"meta-data": {"ami-id": secret}}})
+    for path, status in [("///mmds/", b"204"), ("///mmds//", b"400")]:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.connect(str(microvm.jailer.api_socket_path()))
+            sock.sendall(
+                f"PUT {path} HTTP/1.1\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n\r\n{body}".encode()
+            )
+            assert status in sock.recv(1024)
+
+        microvm.check_log_message(f'The API server received a Put request on "{path}".')
+
+    assert secret not in microvm.log_data
+
     # Check that the fault message return by the client is also logged in the
     # FIFO.
     fault_msg = "Boot source error: The kernel file cannot be opened: No such file or directory (os error 2)"
@@ -147,6 +173,7 @@ def test_api_requests_logs(uvm_plain):
     )
 
 
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
 @pytest.mark.parametrize(
     "log_level,show_level,show_origin",
     [
@@ -158,9 +185,9 @@ def test_api_requests_logs(uvm_plain):
         ("Warning", False, False),
     ],
 )
-def test_log_config(uvm_plain, log_level, show_level, show_origin):
+def test_log_config(uvm, log_level, show_level, show_origin):
     """Exercises different scenarios for testing the logging config."""
-    microvm = uvm_plain
+    microvm = uvm
     microvm.spawn(
         log_level=log_level, log_show_level=show_level, log_show_origin=show_origin
     )

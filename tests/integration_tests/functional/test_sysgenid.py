@@ -3,58 +3,64 @@
 """Test SysGenID device"""
 
 import pytest
+from tenacity import Retrying, stop_after_delay, wait_fixed
+
+from framework.utils_wait import start_guest_process
 
 SYSGENID_BIN_PATH = "/tmp/sysgenid"
-SYSGENID_OUT_PATH = "/tmp/sysgenid.out"
+# Printed by the helper once it has opened the device.
+SYSGENID_READY = "Watching SysGenID"
 
 
-@pytest.fixture(scope="function")
-def vm_with_sysgenid(uvm_plain_any, bin_sysgenid_path):
-    """Create a VM with SysGenID support and the `sysgenid` test binary under `/tmp/sysgenid`"""
-    basevm = uvm_plain_any
-    basevm.spawn()
-
-    basevm.basic_config()
-    basevm.add_net_iface()
-    basevm.start()
-    basevm.ssh.scp_put(bin_sysgenid_path, SYSGENID_BIN_PATH)
-
-    yield basevm
+def wait_for_sysgenid(vm, out_path, expected):
+    """Wait for the watcher to report `expected`; it prints asynchronously."""
+    for attempt in Retrying(
+        wait=wait_fixed(0.1), stop=stop_after_delay(5), reraise=True
+    ):
+        with attempt:
+            _, stdout, _ = vm.ssh.check_output(f"tail -n1 {out_path}")
+            assert stdout.strip() == f"SysGenID: {expected}"
 
 
-def test_sysgenid_via_blocking_read(vm_with_sysgenid):
+# Decorates the shared `uvm_booted` stage via same-name chaining: every booted
+# VM in this module carries the sysgenid test binary at SYSGENID_BIN_PATH.
+@pytest.fixture
+def uvm_booted(uvm_booted, bin_sysgenid_path):
+    """Booted microVM with the sysgenid test binary installed."""
+    uvm_booted.ssh.scp_put(bin_sysgenid_path, SYSGENID_BIN_PATH)
+    return uvm_booted
+
+
+def test_sysgenid_via_blocking_read(uvm_booted):
     """Read the SysGenID value via blocking read()"""
-    vm = vm_with_sysgenid
+    vm = uvm_booted
 
     # Start blocking read()/write() loop.
-    vm.ssh.check_output(f"{SYSGENID_BIN_PATH} -r >{SYSGENID_OUT_PATH} 2>&1 &")
+    out_path = start_guest_process(vm, f"{SYSGENID_BIN_PATH} -r", SYSGENID_READY)
 
     for i in range(5):
         vm.ssh.check_output(f"{SYSGENID_BIN_PATH} -b")
-        _, stdout, _ = vm.ssh.check_output(f"tail -n1 {SYSGENID_OUT_PATH}")
-        assert stdout.strip() == f"SysGenID: {i + 1}"
+        wait_for_sysgenid(vm, out_path, i + 1)
 
 
-def test_sysgenid_via_poll_and_nonblocking_read(vm_with_sysgenid):
+def test_sysgenid_via_poll_and_nonblocking_read(uvm_booted):
     """Read the SysGenID value via poll() and non-blocking read()"""
-    vm = vm_with_sysgenid
+    vm = uvm_booted
 
     # Start poll() / non-blocking read() loop.
-    vm.ssh.check_output(f"{SYSGENID_BIN_PATH} -p >{SYSGENID_OUT_PATH} 2>&1 &")
+    out_path = start_guest_process(vm, f"{SYSGENID_BIN_PATH} -p", SYSGENID_READY)
 
     for i in range(5):
         vm.ssh.check_output(f"{SYSGENID_BIN_PATH} -b")
-        _, stdout, _ = vm.ssh.check_output(f"tail -n1 {SYSGENID_OUT_PATH}")
-        assert stdout.strip() == f"SysGenID: {i + 1}"
+        wait_for_sysgenid(vm, out_path, i + 1)
 
 
-def test_sysgenid_via_mmap(vm_with_sysgenid):
+def test_sysgenid_via_mmap(uvm_booted):
     """Read the SysGenID value via mmap()"""
-    vm = vm_with_sysgenid
+    vm = uvm_booted
 
-    vm.ssh.check_output(f"{SYSGENID_BIN_PATH} -m >{SYSGENID_OUT_PATH} 2>&1 &")
+    out_path = start_guest_process(vm, f"{SYSGENID_BIN_PATH} -m", SYSGENID_READY)
 
     for i in range(5):
         vm.ssh.check_output(f"{SYSGENID_BIN_PATH} -b")
-        _, stdout, _ = vm.ssh.check_output(f"tail -n1 {SYSGENID_OUT_PATH}")
-        assert stdout.strip() == f"SysGenID: {i + 1}"
+        wait_for_sysgenid(vm, out_path, i + 1)

@@ -5,27 +5,24 @@
 
 import json
 import logging
-from pathlib import Path
 
 import pytest
 
-from framework.defs import FC_WORKSPACE_DIR
+from framework.artifacts import get_snapshot_dirs
 from framework.utils import (
     check_entropy,
     check_network_data_integrity,
     generate_mmds_get_request,
     generate_mmds_session_token,
+    get_stable_rss_mem,
     guest_run_fio_iteration,
+    make_guest_dirty_memory,
     populate_data_store,
 )
-from framework.utils_cpu_templates import get_supported_cpu_templates
 from framework.utils_vsock import check_vsock_device
-from integration_tests.functional.test_balloon import (
-    get_stable_rss_mem,
-    make_guest_dirty_memory,
-)
+from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
-pytestmark = pytest.mark.nonci
+pytestmark = [pytest.mark.nonci, pin_vm_backend(VM_BACKEND_KVM)]
 
 
 def _check_guest_monotonic_did_not_jump(ssh_connection, max_delta_sec=10):
@@ -85,21 +82,18 @@ def _test_mmds(vm, mmds_net_iface):
     assert json.loads(stdout) == data_store
 
 
-def get_snapshot_dirs():
-    """Get all the snapshot directories"""
-    snapshot_root_name = "snapshot_artifacts"
-    snapshot_root_dir = Path(FC_WORKSPACE_DIR) / snapshot_root_name
-    cpu_templates = ["None"] + get_supported_cpu_templates()
-    for cpu_template in cpu_templates:
-        for snapshot_dir in snapshot_root_dir.glob(
-            f"**/*_{cpu_template}_guest_snapshot"
-        ):
-            assert snapshot_dir.is_dir()
-            yield pytest.param(snapshot_dir, id=snapshot_dir.name)
+def pytest_generate_tests(metafunc):
+    """The round-trip tarball contains only snapshots from the destination instance type."""
+    if "snapshot_dir" in metafunc.fixturenames:
+        metafunc.parametrize(
+            "snapshot_dir",
+            get_snapshot_dirs(
+                all_artifacts=metafunc.config.getoption("--all-snapshot-artifacts")
+            ),
+        )
 
 
 @pytest.mark.timeout(600)
-@pytest.mark.parametrize("snapshot_dir", get_snapshot_dirs())
 def test_snap_restore_from_artifacts(
     microvm_factory, bin_vsock_path, test_fc_session_root_path, snapshot_dir
 ):

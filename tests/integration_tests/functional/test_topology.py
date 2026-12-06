@@ -9,10 +9,20 @@ import pytest
 from packaging import version
 
 import framework.utils_cpuid as utils
+from framework.artifacts import pin_pci
+from framework.kvm import MAX_SUPPORTED_VCPUS
 from framework.properties import global_props
 from framework.utils import get_kernel_version
+from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
-TOPOLOGY_STR = {1: "0", 2: "0,1", 16: "0-15"}
+pytestmark = pin_vm_backend(VM_BACKEND_KVM)
+
+TOPOLOGY_STR = {
+    1: "0",
+    2: "0,1",
+    16: "0-15",
+    MAX_SUPPORTED_VCPUS: f"0-{MAX_SUPPORTED_VCPUS - 1}",
+}
 PLATFORM = platform.machine()
 
 
@@ -192,9 +202,11 @@ def _check_cache_topology_arm(test_microvm, no_cpus, kernel_version_tpl):
         assert guest_slice == host_slice
 
 
-@pytest.mark.parametrize("num_vcpus", [1, 2, 16])
+@pytest.mark.parametrize("num_vcpus", [1, 2, 16, MAX_SUPPORTED_VCPUS])
 @pytest.mark.parametrize("htt", [True, False], ids=["HTT_ON", "HTT_OFF"])
-def test_cpu_topology(uvm_plain_any, num_vcpus, htt):
+# The transport plays no part in what is asserted: guest CPU state.
+@pin_pci(True)
+def test_cpu_topology(uvm, num_vcpus, htt):
     """
     Check the CPU topology for a microvm with the specified config.
     """
@@ -206,7 +218,7 @@ def test_cpu_topology(uvm_plain_any, num_vcpus, htt):
     if version.parse(get_kernel_version()) >= version.parse("6.14"):
         pytest.skip("Starting on 6.14 KVM exposes a different CPU cache hierarchy")
 
-    vm = uvm_plain_any
+    vm = uvm
     vm.spawn()
     vm.basic_config(vcpu_count=num_vcpus, smt=htt)
     vm.add_net_iface()
@@ -217,15 +229,24 @@ def test_cpu_topology(uvm_plain_any, num_vcpus, htt):
     )
 
 
-@pytest.mark.parametrize("num_vcpus", [1, 2, 16])
+@pytest.mark.skipif(
+    (6, 3) <= global_props.host_linux_version_tpl < (6, 10) and PLATFORM == "aarch64",
+    reason="""On the range [6.3..6.10) of host kernels on aarch64 platform, the
+    cache topology provided by DT and CRIDR_EL1 register do not match. In that
+    case guest uses values from CLIDR_EL1 which will not contain info about L1$
+    and so this test will fail.""",
+)
+@pytest.mark.parametrize("num_vcpus", [1, 2, 16, MAX_SUPPORTED_VCPUS])
 @pytest.mark.parametrize("htt", [True, False], ids=["HTT_ON", "HTT_OFF"])
-def test_cache_topology(uvm_plain_any, num_vcpus, htt):
+# The transport plays no part in what is asserted: guest CPU state.
+@pin_pci(True)
+def test_cache_topology(uvm, num_vcpus, htt):
     """
     Check the cache topology for a microvm with the specified config.
     """
     if htt and PLATFORM == "aarch64":
         pytest.skip("SMT is configurable only on x86.")
-    vm = uvm_plain_any
+    vm = uvm
     vm.spawn()
     vm.basic_config(vcpu_count=num_vcpus, smt=htt)
     vm.add_net_iface()

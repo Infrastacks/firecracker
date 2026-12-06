@@ -6,8 +6,8 @@
 // found in the THIRD-PARTY file.
 
 use std::collections::HashMap;
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{Seek, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
@@ -21,6 +21,7 @@ use kvm_bindings::{
 use kvm_ioctls::VmFd;
 use serde::{Deserialize, Serialize};
 use userfaultfd::Uffd;
+use vm_memory::{GuestMemoryBackend, WriteVolatile};
 use vmm_sys_util::errno;
 use vmm_sys_util::eventfd::EventFd;
 use vmm_sys_util::terminal::Terminal;
@@ -28,18 +29,34 @@ use vmm_sys_util::terminal::Terminal;
 use crate::arch::{GSI_MSI_END, host_page_size};
 pub use crate::arch::{KvmVm, KvmVmError, VmState};
 use crate::logger::{debug, info};
+use crate::nitro_enclave::enclave_vm::EnclaveVm;
+use crate::pci::PciSBDF;
+use crate::pci::msix::MsixTableEntry;
 use crate::persist::CreateSnapshotError;
 use crate::vmm_config::snapshot::SnapshotType;
 use crate::vstate::bus::Bus;
-use crate::vstate::interrupts::{InterruptError, MsixVector, MsixVectorConfig, MsixVectorGroup};
+use crate::vstate::interrupts::{InterruptError, MsixVector, MsixVectorGroup};
 use crate::vstate::kvm::Kvm;
 use crate::vstate::memory::{
-    GuestMemory, GuestMemoryExtension, GuestMemoryMmap, GuestMemoryRegion, GuestMemoryState,
-    GuestRegionMmap, GuestRegionMmapExt, MemoryError,
+    GuestMemoryExtension, GuestMemoryMmap, GuestMemoryRegion, GuestMemoryState, GuestRegionMmap,
+    GuestRegionMmapExt, MemoryError,
 };
 use crate::vstate::resources::ResourceAllocator;
 use crate::vstate::vcpu::{StartThreadedError, VcpuError, VcpuHandle};
 use crate::{DirtyBitmap, Vcpu, mem_size_mib};
+
+/// Maximum number of vCPUs supported by a KVM microVM.
+///
+/// The value is far below what KVM allows (1024 on x86_64, 512 on aarch64). Raising it hits, on
+/// x86_64: Intel's CPUID leaf 0x4 EAX[31:26] encodes the core ID in 6 bits, so 64 cores, which
+/// without SMT is 64 vCPUs; CPUID leaf 0x1 EBX[23:16] rejects counts above 128; and the MP table
+/// and ACPI MADT both identify a CPU by an 8-bit APIC ID. On aarch64 none of these exist, and the
+/// bound is the kernel VGIC, at 512 vCPUs.
+pub const MAX_SUPPORTED_KVM_VCPUS: u16 = 64;
+
+/// The KVM vCPU plumbing narrows the count to a `u8`, so the limit must fit in
+/// one for that narrowing to be infallible.
+const _: () = assert!(MAX_SUPPORTED_KVM_VCPUS <= u8::MAX as u16);
 
 /// Error type for [`KvmVm::start_vcpus`].
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -80,6 +97,10 @@ pub struct VmCommon {
     pub vcpus_handles: Mutex<Vec<VcpuHandle>>,
     /// Event fd written to by vCPUs on exit.
     pub vcpus_exit_evt: EventFd,
+    /// Test-only countdown that forces the Nth-next `set_user_memory_region` call to fail, used
+    /// to exercise partial-failure handling. 0 means never fail.
+    #[cfg(test)]
+    fail_set_user_memory_region_in: AtomicU32,
 }
 
 /// Errors associated with the wrappers over KVM ioctls.
@@ -111,11 +132,14 @@ pub enum VmError {
     MemoryError(#[from] MemoryError),
 }
 
-/// VM abstraction: either a KVM-based VM or (in the future) a Nitro Enclave.
+/// VM abstraction: either a KVM-based VM or a Nitro Enclave.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Vm {
     /// KVM-backed virtual machine.
     Kvm(Arc<KvmVm>),
+    /// Nitro Enclave-backed virtual machine.
+    Enclave(EnclaveVm),
 }
 
 impl Vm {
@@ -123,6 +147,7 @@ impl Vm {
     pub fn type_name(&self) -> &'static str {
         match self {
             Vm::Kvm(_) => "Kvm",
+            Vm::Enclave(_) => "Enclave",
         }
     }
 
@@ -130,6 +155,15 @@ impl Vm {
     pub fn as_kvm(&self) -> Option<&Arc<KvmVm>> {
         match self {
             Vm::Kvm(v) => Some(v),
+            Vm::Enclave(_) => None,
+        }
+    }
+
+    /// Returns a reference to the inner EnclaveVm, or `None` if this is not an Enclave VM.
+    pub fn as_enclave(&self) -> Option<&EnclaveVm> {
+        match self {
+            Vm::Kvm(_) => None,
+            Vm::Enclave(e) => Some(e),
         }
     }
 }
@@ -188,13 +222,22 @@ impl KvmVm {
             uffd: None,
             vcpus_handles: Mutex::new(Vec::new()),
             vcpus_exit_evt,
+            #[cfg(test)]
+            fail_set_user_memory_region_in: AtomicU32::new(0),
         })
     }
 
     /// Creates the specified number of [`Vcpu`]s.
     ///
     /// Each vCPU gets a clone of the `vcpus_exit_evt` EventFd stored on this KvmVm.
-    pub fn create_vcpus(&mut self, vcpu_count: u8) -> Result<Vec<Vcpu>, VmError> {
+    ///
+    /// This also creates the irqchip, which KVM registers on its io bus. Since Linux 6.18 (commit
+    /// 7d9a0273c459, "KVM: Avoid synchronize_srcu() in kvm_io_bus_register_dev()") that
+    /// registration starts an SRCU grace period, and a memslot update issued right after it waits
+    /// for the grace period to end (tens of ms), so register every memslot before calling this.
+    /// Intel hosts still wait once: KVM adds its own APIC access page memslot while creating the
+    /// first vCPU.
+    pub fn create_vcpus(&self, vcpu_count: u8) -> Result<Vec<Vcpu>, VmError> {
         self.arch_pre_create_vcpus(vcpu_count)?;
 
         let mut vcpus = Vec::with_capacity(vcpu_count as usize);
@@ -418,12 +461,32 @@ impl KvmVm {
         &self,
         region: kvm_userspace_memory_region,
     ) -> Result<(), VmError> {
+        #[cfg(test)]
+        if self.common.fail_set_user_memory_region_in.try_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |n| (n > 0).then(|| n - 1),
+        ) == Ok(1)
+        {
+            return Err(VmError::SetUserMemoryRegion(kvm_ioctls::Error::new(
+                libc::ENOMEM,
+            )));
+        }
         // SAFETY: Safe because the fd is a valid KVM file descriptor.
         unsafe {
             self.fd()
                 .set_user_memory_region(region)
                 .map_err(VmError::SetUserMemoryRegion)
         }
+    }
+
+    /// Test-only: arm the fault injector so the `n`th subsequent call to
+    /// [`Self::set_user_memory_region`] fails (n == 1 fails the very next call).
+    #[cfg(test)]
+    pub(crate) fn fail_next_set_user_memory_region(&self, n: u32) {
+        self.common
+            .fail_set_user_memory_region_in
+            .store(n, Ordering::Relaxed);
     }
 
     fn register_memory_region(&mut self, region: Arc<GuestRegionMmapExt>) -> Result<(), VmError> {
@@ -523,6 +586,24 @@ impl KvmVm {
         &self.common.guest_memory
     }
 
+    /// Whether a vhost-user backend can map this VM's guest memory.
+    ///
+    /// Guest memory is a shared memfd mapping when a vhost-user device or a
+    /// memory backend is configured before boot, or when it is restored with
+    /// `SharedMemfd`. Anonymous memory and a private mapping of a read-only
+    /// snapshot file cannot be mapped by a backend at all. Memory served by a
+    /// page fault handler is rejected too: a vhost-user backend maps the memfd
+    /// without the userfaultfd, so it would read holes where pages have not
+    /// been populated yet.
+    pub fn vhost_user_memory_shareable(&self) -> bool {
+        // Never empty after boot, so `all` cannot pass vacuously.
+        self.common.uffd.is_none()
+            && self
+                .guest_memory()
+                .iter()
+                .all(|r| r.is_shared() && r.file_offset().is_some())
+    }
+
     /// Gets a mutable reference to this [`KvmVm`]'s [`ResourceAllocator`] object
     pub fn resource_allocator(&self) -> MutexGuard<'_, ResourceAllocator> {
         self.common
@@ -531,33 +612,52 @@ impl KvmVm {
             .expect("Poisoned lock")
     }
 
-    /// Resets the KVM dirty bitmap for each of the guest's memory regions.
-    pub fn reset_dirty_bitmap(&self) {
-        self.guest_memory()
-            .iter()
-            .flat_map(|region| region.plugged_slots())
-            .for_each(|mem_slot| {
-                let _ = self.fd().get_dirty_log(mem_slot.slot, mem_slot.slice.len());
-            });
+    /// Takes the pages dirtied since the last take, one bitmap per region, clearing Firecracker's
+    /// bitmap and KVM's log. Guest memory must track dirty pages.
+    ///
+    /// If reading KVM's log fails, the pages taken so far are marked dirty again.
+    pub fn take_dirty_bitmap(&self) -> Result<DirtyBitmap, VmError> {
+        let guest_memory = self.guest_memory();
+        let mut dirty_bitmap = guest_memory.take_dirty();
+        let merged = guest_memory.merge_slot_kvm_dirty_logs(&mut dirty_bitmap, |mem_slot| {
+            self.fd()
+                .get_dirty_log(mem_slot.slot, mem_slot.slice.len())
+                .map_err(VmError::GetDirtyLog)
+        });
+        if let Err(err) = merged {
+            guest_memory.store_dirty_bitmap(&dirty_bitmap);
+            return Err(err);
+        }
+        Ok(dirty_bitmap)
     }
 
-    /// Retrieves the KVM dirty bitmap for each of the guest's memory regions.
-    pub fn get_dirty_bitmap(&self) -> Result<DirtyBitmap, VmError> {
+    /// Whether guest memory tracks dirty pages. Either every region does, or none does.
+    fn tracks_dirty_pages(&self) -> bool {
+        let guest_memory = self.guest_memory();
+        let tracked = guest_memory
+            .iter()
+            .filter(|region| (**region).bitmap().is_some())
+            .count();
+        assert!(tracked == 0 || tracked == guest_memory.num_regions());
+        tracked != 0
+    }
+
+    /// The pages resident in memory, one bitmap per region.
+    fn resident_pages(&self) -> Result<DirtyBitmap, VmError> {
+        let page_size = host_page_size();
         self.guest_memory()
             .iter()
-            .flat_map(|region| region.plugged_slots())
-            .map(|mem_slot| {
-                let bitmap = match mem_slot.slice.bitmap() {
-                    Some(_) => self
-                        .fd()
-                        .get_dirty_log(mem_slot.slot, mem_slot.slice.len())
-                        .map_err(VmError::GetDirtyLog)?,
-                    None => mincore_bitmap(
-                        mem_slot.slice.ptr_guard_mut().as_ptr(),
-                        mem_slot.slice.len(),
-                    )?,
-                };
-                Ok((mem_slot.slot, bitmap))
+            .map(|region| {
+                let mut bitmap = vec![0; (region.size() / page_size).div_ceil(64)];
+                for (i, (mem_slot, plugged)) in region.slots().enumerate() {
+                    if plugged {
+                        bitmap[region.slot_words(i)].copy_from_slice(&mincore_bitmap(
+                            mem_slot.slice.ptr_guard_mut().as_ptr(),
+                            mem_slot.slice.len(),
+                        )?);
+                    }
+                }
+                Ok(bitmap)
             })
             .collect()
     }
@@ -568,10 +668,11 @@ impl KvmVm {
     /// If `snapshot_type` is [`SnapshotType::Diff`], and `mem_file_path` exists and is a snapshot
     /// file of matching size, then the diff snapshot will be directly merged into the existing
     /// snapshot. Otherwise, existing files are simply overwritten.
-    pub(crate) fn snapshot_memory_to_file(
+    pub(crate) fn snapshot_memory_to_path(
         &self,
         mem_file_path: &Path,
         snapshot_type: SnapshotType,
+        sync_snapshot_files: bool,
     ) -> Result<(), CreateSnapshotError> {
         use self::CreateSnapshotError::*;
 
@@ -612,22 +713,43 @@ impl KvmVm {
         file.set_len(expected_size)
             .map_err(|e| MemoryBackingFile("set_length", e))?;
 
-        match snapshot_type {
-            SnapshotType::Diff => {
-                let dirty_bitmap = self.get_dirty_bitmap()?;
-                self.guest_memory().dump_dirty(&mut file, &dirty_bitmap)?;
-            }
-            SnapshotType::Full => {
-                self.guest_memory().dump(&mut file)?;
-                self.reset_dirty_bitmap();
-                self.guest_memory().reset_dirty();
-            }
-        };
+        self.snapshot_memory_to_file(&mut file, snapshot_type, sync_snapshot_files)
+    }
 
+    /// Writes guest memory to `file` as a snapshot of `snapshot_type`, taking the dirty pages it
+    /// covers, then flushes it and, if asked, syncs it. If any of that fails, the pages taken are
+    /// marked dirty again.
+    fn snapshot_memory_to_file<F: MemoryFile>(
+        &self,
+        file: &mut F,
+        snapshot_type: SnapshotType,
+        sync_snapshot_files: bool,
+    ) -> Result<(), CreateSnapshotError> {
+        use self::CreateSnapshotError::{Memory, MemoryBackingFile};
+
+        let guest_memory = self.guest_memory();
+        let dirty_bitmap = match (snapshot_type, self.tracks_dirty_pages()) {
+            (_, true) => self.take_dirty_bitmap()?,
+            (SnapshotType::Diff, false) => self.resident_pages()?,
+            (SnapshotType::Full, false) => DirtyBitmap::new(),
+        };
+        let put_back = |_: &CreateSnapshotError| guest_memory.store_dirty_bitmap(&dirty_bitmap);
+
+        match snapshot_type {
+            SnapshotType::Diff => guest_memory.dump_dirty(file, &dirty_bitmap),
+            SnapshotType::Full => guest_memory.dump(file),
+        }
+        .map_err(Memory)
+        .inspect_err(put_back)?;
         file.flush()
-            .map_err(|err| MemoryBackingFile("flush", err))?;
-        file.sync_all()
-            .map_err(|err| MemoryBackingFile("sync_all", err))
+            .map_err(|err| MemoryBackingFile("flush", err))
+            .inspect_err(put_back)?;
+        if sync_snapshot_files {
+            file.sync_all()
+                .map_err(|err| MemoryBackingFile("sync_all", err))
+                .inspect_err(put_back)?;
+        }
+        Ok(())
     }
 
     /// Register a device IRQ
@@ -667,28 +789,34 @@ impl KvmVm {
     pub fn register_msi(
         &self,
         route: &MsixVector,
-        masked: bool,
-        config: MsixVectorConfig,
+        table_entry: &MsixTableEntry,
+        pci_sbdf: PciSBDF,
     ) -> Result<(), errno::Error> {
         let mut entry = kvm_irq_routing_entry {
             gsi: route.gsi,
             type_: KVM_IRQ_ROUTING_MSI,
             ..Default::default()
         };
-        entry.u.msi.address_lo = config.low_addr;
-        entry.u.msi.address_hi = config.high_addr;
-        entry.u.msi.data = config.data;
+        entry.u.msi.address_lo = table_entry.msg_addr_lo;
+        entry.u.msi.address_hi = table_entry.msg_addr_hi;
+        entry.u.msi.data = table_entry.msg_data;
 
         if self.common.fd.check_extension(kvm_ioctls::Cap::MsiDevid) {
             entry.flags = KVM_MSI_VALID_DEVID;
-            entry.u.msi.__bindgen_anon_1.devid = config.devid.into();
+            entry.u.msi.__bindgen_anon_1.devid = pci_sbdf.into();
         }
 
         self.common
             .interrupts
             .lock()
             .expect("Poisoned lock")
-            .insert(route.gsi, RoutingEntry { entry, masked });
+            .insert(
+                route.gsi,
+                RoutingEntry {
+                    entry,
+                    masked: table_entry.masked(),
+                },
+            );
 
         Ok(())
     }
@@ -714,17 +842,26 @@ impl KvmVm {
     /// Set GSI routes to KVM
     pub fn set_gsi_routes(&self) -> Result<(), InterruptError> {
         let entries = self.common.interrupts.lock().expect("Poisoned lock");
-        let mut routes = KvmIrqRouting::new(0)?;
-
-        for entry in entries.values() {
-            if entry.masked {
-                continue;
-            }
-            routes.push(entry.entry)?;
+        let unmasked = entries.values().filter(|e| !e.masked).count();
+        let mut routes = KvmIrqRouting::new(unmasked)?;
+        for (slot, entry) in entries.values().filter(|e| !e.masked).enumerate() {
+            routes.as_mut_slice()[slot] = entry.entry;
         }
 
         self.common.fd.set_gsi_routing(&routes)?;
         Ok(())
+    }
+}
+
+/// A file a memory snapshot is written to. Separate from `File` so tests can inject I/O failures
+/// and guest memory writes during the copy.
+trait MemoryFile: WriteVolatile + Seek + Write {
+    fn sync_all(&self) -> std::io::Result<()>;
+}
+
+impl MemoryFile for File {
+    fn sync_all(&self) -> std::io::Result<()> {
+        File::sync_all(self)
     }
 }
 
@@ -765,23 +902,226 @@ fn mincore_bitmap(addr: *mut u8, len: usize) -> Result<Vec<u64>, VmError> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::assert_matches;
     use std::sync::atomic::Ordering;
 
     use vm_memory::GuestAddress;
-    use vm_memory::mmap::MmapRegionBuilder;
 
     use super::*;
+    use crate::arch;
     use crate::pci::PciSBDF;
+    use crate::pci::msix::MsixTableEntry;
     use crate::snapshot::Persist;
     use crate::test_utils::single_region_mem_raw;
     use crate::utils::mib_to_bytes;
+    use crate::vmm_config::machine_config::HugePageConfig;
     use crate::vstate::kvm::Kvm;
-    use crate::vstate::memory::GuestRegionMmap;
+    use crate::vstate::memory::anonymous;
 
     // Auxiliary function being used throughout the tests.
     pub(crate) fn setup_vm() -> KvmVm {
         let kvm = Kvm::new(vec![]).expect("Cannot create Kvm");
         KvmVm::new(kvm).expect("Cannot create new vm")
+    }
+
+    /// What a `TestMemoryFile` does besides writing to its file.
+    enum TestMemoryFileState<'a> {
+        /// Fails the named step: "write", "flush" or "sync".
+        Fails(&'static str),
+        /// After each write of guest memory to the file, writes `value` to guest memory at `addr`.
+        Races {
+            memory: &'a GuestMemoryMmap,
+            addr: GuestAddress,
+            value: u8,
+        },
+    }
+
+    /// A memory file that fails a step, or races guest memory writes with the copy.
+    struct TestMemoryFile<'a> {
+        file: File,
+        state: TestMemoryFileState<'a>,
+    }
+
+    impl TestMemoryFile<'_> {
+        fn check(&self, step: &str) -> std::io::Result<()> {
+            match self.state {
+                TestMemoryFileState::Fails(fails) if fails == step => {
+                    Err(std::io::Error::other(format!("{step} failed")))
+                }
+                _ => Ok(()),
+            }
+        }
+    }
+
+    impl WriteVolatile for TestMemoryFile<'_> {
+        fn write_volatile<B: vm_memory::bitmap::BitmapSlice>(
+            &mut self,
+            buf: &vm_memory::VolatileSlice<B>,
+        ) -> Result<usize, vm_memory::VolatileMemoryError> {
+            use crate::vstate::memory::Bytes;
+
+            self.check("write")
+                .map_err(vm_memory::VolatileMemoryError::IOError)?;
+            let written = self.file.write_volatile(buf)?;
+            if let TestMemoryFileState::Races {
+                memory,
+                addr,
+                value,
+            } = self.state
+            {
+                memory.write_obj(value, addr).unwrap();
+            }
+            Ok(written)
+        }
+    }
+
+    impl Seek for TestMemoryFile<'_> {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.file.seek(pos)
+        }
+    }
+
+    impl Write for TestMemoryFile<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.file.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.check("flush")?;
+            self.file.flush()
+        }
+    }
+
+    impl MemoryFile for TestMemoryFile<'_> {
+        fn sync_all(&self) -> std::io::Result<()> {
+            self.check("sync")?;
+            self.file.sync_all()
+        }
+    }
+
+    #[test]
+    fn test_failed_memory_snapshot_keeps_dirty_pages() {
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::vstate::memory::{Bitmap, Bytes};
+
+        let page_size = host_page_size();
+        let mut vm = setup_vm();
+        let regions = anonymous(
+            &[(GuestAddress(0), 4 * page_size)],
+            true,
+            HugePageConfig::None,
+        );
+        vm.register_dram_memory_regions(regions.unwrap()).unwrap();
+        let is_dirty = || {
+            vm.guest_memory()
+                .iter()
+                .any(|region| region.bitmap().dirty_at(page_size))
+        };
+
+        for snapshot_type in [SnapshotType::Diff, SnapshotType::Full] {
+            vm.guest_memory()
+                .write(&[1], GuestAddress(page_size as u64))
+                .unwrap();
+            for fails in ["write", "flush", "sync"] {
+                let mut file = TestMemoryFile {
+                    file: TempFile::new().unwrap().into_file(),
+                    state: TestMemoryFileState::Fails(fails),
+                };
+                vm.snapshot_memory_to_file(&mut file, snapshot_type, true)
+                    .unwrap_err();
+                assert!(is_dirty(), "{snapshot_type:?}: {fails} failed");
+            }
+
+            let mut file = TempFile::new().unwrap().into_file();
+            vm.snapshot_memory_to_file(&mut file, snapshot_type, true)
+                .unwrap();
+            assert!(!is_dirty(), "{snapshot_type:?} succeeded");
+        }
+    }
+
+    #[test]
+    fn test_write_during_memory_snapshot_stays_dirty() {
+        use std::os::unix::fs::FileExt;
+
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::vstate::memory::{Bitmap, Bytes};
+
+        let page_size = host_page_size();
+        let mut vm = setup_vm();
+        let regions = anonymous(
+            &[(GuestAddress(0), 4 * page_size)],
+            true,
+            HugePageConfig::None,
+        );
+        vm.register_dram_memory_regions(regions.unwrap()).unwrap();
+        let addr = GuestAddress(page_size as u64);
+        let mut file = TempFile::new().unwrap().into_file();
+
+        for snapshot_type in [SnapshotType::Diff, SnapshotType::Full] {
+            vm.guest_memory().write_obj(1u8, addr).unwrap();
+            let mut racing_file = TestMemoryFile {
+                file,
+                state: TestMemoryFileState::Races {
+                    memory: vm.guest_memory(),
+                    addr,
+                    value: 2,
+                },
+            };
+            vm.snapshot_memory_to_file(&mut racing_file, snapshot_type, false)
+                .unwrap();
+            file = racing_file.file;
+            let is_dirty = vm
+                .guest_memory()
+                .iter()
+                .any(|region| region.bitmap().dirty_at(page_size));
+            assert!(is_dirty, "{snapshot_type:?}");
+
+            file.rewind().unwrap();
+            vm.snapshot_memory_to_file(&mut file, SnapshotType::Diff, false)
+                .unwrap();
+            let mut byte = [0];
+            file.read_exact_at(&mut byte, page_size as u64).unwrap();
+            assert_eq!(byte, [2], "{snapshot_type:?}");
+            file.rewind().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_failed_dirty_log_read_keeps_firecracker_marks() {
+        use crate::vstate::memory::{Bitmap, Bytes};
+
+        let page_size = host_page_size();
+        let mut vm = setup_vm();
+        let dram = anonymous(
+            &[(GuestAddress(0), 4 * page_size)],
+            true,
+            HugePageConfig::None,
+        );
+        vm.register_dram_memory_regions(dram.unwrap()).unwrap();
+        let hotplug = anonymous(
+            &[(GuestAddress(mib_to_bytes(1) as u64), 64 * page_size)],
+            true,
+            HugePageConfig::None,
+        );
+        vm.register_hotpluggable_memory_region(
+            hotplug.unwrap().into_iter().next().unwrap(),
+            64 * page_size,
+        )
+        .unwrap();
+        vm.guest_memory()
+            .write(&[1], GuestAddress(page_size as u64))
+            .unwrap();
+
+        // Marking the hotplug slot plugged without adding it to KVM makes reading its dirty log
+        // fail, after the DRAM slot's log was read.
+        let hotplug = vm.guest_memory().iter().nth(1).unwrap();
+        hotplug.plugged.lock().unwrap().set(0, true);
+        vm.take_dirty_bitmap().unwrap_err();
+
+        let dram = vm.guest_memory().iter().next().unwrap();
+        assert!(dram.bitmap().dirty_at(page_size));
     }
 
     // Auxiliary function being used throughout the tests.
@@ -790,6 +1130,48 @@ pub(crate) mod tests {
         let gm = single_region_mem_raw(mem_size);
         vm.register_dram_memory_regions(gm).unwrap();
         vm
+    }
+
+    #[test]
+    fn test_vhost_user_memory_shareable() {
+        // Anonymous: what a VM booted without a vhost-user device gets.
+        let vm = setup_vm_with_memory(mib_to_bytes(128));
+        assert!(!vm.vhost_user_memory_shareable());
+
+        // memfd-backed: what a VM configured with a vhost-user block before boot
+        // gets.
+        let mut vm = setup_vm();
+        let regions = arch::arch_memory_regions(mib_to_bytes(128)).unwrap();
+        let total: u64 = regions.iter().map(|&(_, size)| size as u64).sum();
+        let gm = crate::vstate::memory::MemfdBacking::new(total, HugePageConfig::None)
+            .unwrap()
+            .allocate(&regions, false, HugePageConfig::None)
+            .unwrap();
+        vm.register_dram_memory_regions(gm).unwrap();
+        assert!(vm.vhost_user_memory_shareable());
+
+        // The same memory restored with `SharedMemfd`: a page fault handler serves
+        // it, so a vhost-user backend would read unpopulated pages as holes.
+        let uffd = userfaultfd::UffdBuilder::new()
+            .user_mode_only(false)
+            .create()
+            .unwrap();
+        vm.set_uffd(Some(uffd));
+        assert!(!vm.vhost_user_memory_shareable());
+        vm.set_uffd(None);
+        assert!(vm.vhost_user_memory_shareable());
+
+        // A snapshot file is mapped private: it has a descriptor and must still be
+        // rejected.
+        let mut vm = setup_vm();
+        let file = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
+        let regions = arch::arch_memory_regions(mib_to_bytes(128)).unwrap();
+        let total: u64 = regions.iter().map(|&(_, size)| size as u64).sum();
+        file.set_len(total).unwrap();
+        let gm = crate::vstate::memory::snapshot_file(file, &regions, false, HugePageConfig::None)
+            .unwrap();
+        vm.register_dram_memory_regions(gm).unwrap();
+        assert!(!vm.vhost_user_memory_shareable());
     }
 
     #[test]
@@ -822,33 +1204,16 @@ pub(crate) mod tests {
         let mut vm = setup_vm();
         let max_nr_regions = vm.kvm().max_nr_memslots();
 
-        // SAFETY: valid mmap parameters
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                0x1000,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_ANONYMOUS | libc::MAP_PRIVATE,
-                -1,
-                0,
-            )
-        };
-
-        assert_ne!(ptr, libc::MAP_FAILED);
-
         for i in 0..=max_nr_regions {
-            // SAFETY: we assert above that the ptr is valid, and the size matches what we passed to
-            // mmap
-            let region = unsafe {
-                MmapRegionBuilder::new(0x1000)
-                    .with_raw_mmap_pointer(ptr.cast())
-                    .build()
-                    .unwrap()
-            };
+            let regions = anonymous(
+                &[(GuestAddress(i as u64 * 0x1000), 0x1000)],
+                false,
+                HugePageConfig::None,
+            )
+            .unwrap();
+            assert_eq!(regions.len(), 1);
 
-            let region = GuestRegionMmap::new(region, GuestAddress(i as u64 * 0x1000)).unwrap();
-
-            let res = vm.register_dram_memory_regions(vec![region]);
+            let res = vm.register_dram_memory_regions(regions);
 
             if max_nr_regions <= i {
                 assert!(
@@ -872,14 +1237,14 @@ pub(crate) mod tests {
     #[test]
     fn test_create_vcpus() {
         let vcpu_count = 2;
-        let mut vm = setup_vm_with_memory(mib_to_bytes(128));
+        let vm = setup_vm_with_memory(mib_to_bytes(128));
 
         let vcpu_vec = vm.create_vcpus(vcpu_count).unwrap();
 
         assert_eq!(vcpu_vec.len(), vcpu_count as usize);
     }
 
-    fn enable_irqchip(vm: &mut KvmVm) {
+    fn enable_irqchip(vm: &KvmVm) {
         #[cfg(target_arch = "x86_64")]
         vm.setup_irqchip().unwrap();
         #[cfg(target_arch = "aarch64")]
@@ -894,10 +1259,17 @@ pub(crate) mod tests {
         assert_eq!(msix_group.num_vectors(), 4);
     }
 
+    /// Enable all vectors MSI-X vector group
+    pub fn enable_all_vectors(vector_group: &MsixVectorGroup) {
+        for route in &vector_group.vectors {
+            route.enable(&vector_group.vm.common.fd).unwrap();
+        }
+    }
+
     #[test]
-    fn test_msi_vector_group_enable_disable() {
-        let mut vm = setup_vm_with_memory(mib_to_bytes(128));
-        enable_irqchip(&mut vm);
+    fn test_msi_vector_group_disable() {
+        let vm = setup_vm_with_memory(mib_to_bytes(128));
+        enable_irqchip(&vm);
         let vm = Arc::new(vm);
         let msix_group = KvmVm::create_msix_group(vm.clone(), 4).unwrap();
 
@@ -905,14 +1277,8 @@ pub(crate) mod tests {
         for route in &msix_group.vectors {
             assert!(!route.enabled.load(Ordering::Acquire))
         }
-
-        // Enable works
-        msix_group.enable().unwrap();
-        for route in &msix_group.vectors {
-            assert!(route.enabled.load(Ordering::Acquire));
-        }
-        // Enabling an enabled group doesn't error out
-        msix_group.enable().unwrap();
+        // Enabling vectors
+        enable_all_vectors(&msix_group);
 
         // Disable works
         msix_group.disable().unwrap();
@@ -924,8 +1290,8 @@ pub(crate) mod tests {
 
     #[test]
     fn test_msi_vector_group_trigger() {
-        let mut vm = setup_vm_with_memory(mib_to_bytes(128));
-        enable_irqchip(&mut vm);
+        let vm = setup_vm_with_memory(mib_to_bytes(128));
+        enable_irqchip(&vm);
 
         let vm = Arc::new(vm);
         let msix_group = KvmVm::create_msix_group(vm.clone(), 4).unwrap();
@@ -954,39 +1320,42 @@ pub(crate) mod tests {
 
     #[test]
     fn test_msi_vector_group_update_invalid_vector() {
-        let mut vm = setup_vm_with_memory(mib_to_bytes(128));
-        enable_irqchip(&mut vm);
+        let vm = setup_vm_with_memory(mib_to_bytes(128));
+        enable_irqchip(&vm);
         let vm = Arc::new(vm);
         let msix_group = KvmVm::create_msix_group(vm.clone(), 4).unwrap();
-        let config = MsixVectorConfig {
-            high_addr: 0x42,
-            low_addr: 0x12,
-            data: 0x12,
-            devid: PciSBDF::from(0xafa),
+        let sbdf = PciSBDF::from(0xafa);
+        let config = MsixTableEntry {
+            msg_addr_hi: 0x42,
+            msg_addr_lo: 0x12,
+            msg_data: 0x12,
+            // Masked
+            vector_ctl: 0x1,
         };
-        msix_group.update(0, config, true, true).unwrap();
-        msix_group.update(4, config, true, true).unwrap_err();
+        msix_group.update(0, &config, sbdf).unwrap();
+        assert_matches!(
+            msix_group.update(4, &config, sbdf),
+            Err(InterruptError::InvalidVectorIndex(4)),
+        );
     }
 
     #[test]
     fn test_msi_vector_group_update() {
-        let mut vm = setup_vm_with_memory(mib_to_bytes(128));
-        enable_irqchip(&mut vm);
+        let vm = setup_vm_with_memory(mib_to_bytes(128));
+        enable_irqchip(&vm);
         let vm = Arc::new(vm);
         assert!(vm.common.interrupts.lock().unwrap().is_empty());
         let msix_group = KvmVm::create_msix_group(vm.clone(), 4).unwrap();
+        let pci_sbdf = PciSBDF::from(0xafa);
 
         // Set some configuration for the vectors. Initially all are masked
-        let mut config = MsixVectorConfig {
-            high_addr: 0x42,
-            low_addr: 0x13,
-            data: 0x12,
-            devid: PciSBDF::from(0xafa),
-        };
-        for i in 0..4 {
-            config.data = 0x12 * i;
-            msix_group.update(i as usize, config, true, false).unwrap();
-        }
+        let configs: [_; 4] = std::array::from_fn(|idx| MsixTableEntry {
+            msg_addr_hi: 0x42,
+            msg_addr_lo: 0x13,
+            msg_data: 0x12 * u32::try_from(idx).unwrap(),
+            vector_ctl: 0x1, // Masked
+        });
+        msix_group.update_batched(&configs, pci_sbdf).unwrap();
 
         // All vectors should be disabled
         for vector in &msix_group.vectors {
@@ -1009,7 +1378,7 @@ pub(crate) mod tests {
         }
 
         // Simply enabling the vectors should not update the registered IRQ routes
-        msix_group.enable().unwrap();
+        enable_all_vectors(&msix_group);
         for i in 0..4 {
             let gsi = crate::arch::GSI_MSI_START + i;
             let interrupts = vm.common.interrupts.lock().unwrap();
@@ -1023,16 +1392,30 @@ pub(crate) mod tests {
                 assert_eq!(kvm_route.entry.u.msi.address_lo, 0x13);
                 assert_eq!(kvm_route.entry.u.msi.data, 0x12 * i);
             }
+            assert!(
+                msix_group.vectors[i as usize]
+                    .enabled
+                    .load(Ordering::Acquire)
+            );
         }
+        msix_group.disable().unwrap();
 
-        // Updating the config of a vector should enable its route (and only its route)
-        config.data = 0;
-        msix_group.update(0, config, false, true).unwrap();
+        let unmasked0 = MsixTableEntry {
+            vector_ctl: 0x0, // un-masked
+            ..configs[0].clone()
+        };
+        let unmasked1 = MsixTableEntry {
+            vector_ctl: 0x0, // un-masked
+            ..configs[1].clone()
+        };
+        // `update` and `register` will update the in-memory GSI config of its route (and only its route)
+        msix_group.update(0, &unmasked0, pci_sbdf).unwrap();
+        msix_group.register(1, &unmasked1, pci_sbdf).unwrap();
         for i in 0..4 {
             let gsi = crate::arch::GSI_MSI_START + i;
             let interrupts = vm.common.interrupts.lock().unwrap();
             let kvm_route = interrupts.get(&gsi).unwrap();
-            assert_eq!(kvm_route.masked, i != 0);
+            assert_eq!(kvm_route.masked, i >= 2);
             assert_eq!(kvm_route.entry.gsi, gsi);
             assert_eq!(kvm_route.entry.type_, KVM_IRQ_ROUTING_MSI);
             // SAFETY: because we know we setup MSI routes.
@@ -1041,18 +1424,30 @@ pub(crate) mod tests {
                 assert_eq!(kvm_route.entry.u.msi.address_lo, 0x13);
                 assert_eq!(kvm_route.entry.u.msi.data, 0x12 * i);
             }
+            // However, only `update` (first vector) will actually enable be enabled
+            assert_eq!(
+                msix_group.vectors[i as usize]
+                    .enabled
+                    .load(Ordering::Acquire),
+                i == 0,
+            );
         }
     }
 
     #[test]
     fn test_msi_vector_group_persistence() {
-        let mut vm = setup_vm_with_memory(mib_to_bytes(128));
-        enable_irqchip(&mut vm);
+        let vm = setup_vm_with_memory(mib_to_bytes(128));
+        enable_irqchip(&vm);
         let vm = Arc::new(vm);
         let msix_group = KvmVm::create_msix_group(vm.clone(), 4).unwrap();
 
-        msix_group.enable().unwrap();
+        enable_all_vectors(&msix_group);
         let state = msix_group.save();
+
+        // On the real restore path the allocator state omits MSI GSIs before devices replay
+        // their allocations. Mimic that here so `restore` can re-claim the saved GSIs.
+        let allocator_state = vm.resource_allocator().save();
+        *vm.resource_allocator() = ResourceAllocator::restore((), &allocator_state).unwrap();
         let restored_group = MsixVectorGroup::restore(vm.clone(), &state).unwrap();
 
         assert_eq!(msix_group.num_vectors(), restored_group.num_vectors());
@@ -1071,9 +1466,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_msi_vector_group_restore_rejects_out_of_range_gsi() {
+        let vm = setup_vm_with_memory(mib_to_bytes(128));
+        enable_irqchip(&vm);
+        let vm = Arc::new(vm);
+
+        // A snapshot with a GSI outside the managed MSI range must be rejected rather than panic
+        // when the GSI is later freed on drop.
+        let tampered_state = vec![arch::GSI_MSI_END + 1];
+        MsixVectorGroup::restore(vm.clone(), &tampered_state).unwrap_err();
+    }
+
+    #[test]
     fn test_msi_vector_group_drop_frees_gsis() {
-        let mut vm = setup_vm_with_memory(mib_to_bytes(128));
-        enable_irqchip(&mut vm);
+        let vm = setup_vm_with_memory(mib_to_bytes(128));
+        enable_irqchip(&vm);
         let vm = Arc::new(vm);
 
         let gsis_before = vm.resource_allocator().allocate_gsi_msi(1).unwrap();
@@ -1088,15 +1495,17 @@ pub(crate) mod tests {
         // table in the same state as before.
         {
             let group = KvmVm::create_msix_group(vm.clone(), 4).unwrap();
-            let config = MsixVectorConfig {
-                high_addr: 0x42,
-                low_addr: 0x13,
-                data: 0x12,
-                devid: PciSBDF::from(0xafa),
+            let table_entry = MsixTableEntry {
+                msg_addr_hi: 0x42,
+                msg_addr_lo: 0x13,
+                msg_data: 0x12,
+                // Unmasked
+                vector_ctl: 0x0,
             };
-            for i in 0..group.num_vectors() as usize {
-                group.update(i, config, false, true).unwrap();
-            }
+            let table_entries = vec![table_entry.clone(); 4];
+            group
+                .update_batched(&table_entries, PciSBDF::from(0xafa))
+                .unwrap();
             assert_eq!(vm.common.interrupts.lock().unwrap().len(), 4);
         }
 
@@ -1110,10 +1519,10 @@ pub(crate) mod tests {
     fn test_restore_state_resource_allocator() {
         use vm_allocator::AllocPolicy;
 
-        let mut vm = setup_vm_with_memory(0x1000);
+        let vm = setup_vm_with_memory(0x1000);
         vm.setup_irqchip().unwrap();
 
-        // Allocate a GSI and some memory and make sure they are still allocated after restore
+        // Allocate a GSI and some memory.
         let (gsi, range) = {
             let mut resource_allocator = vm.resource_allocator();
 
@@ -1132,9 +1541,14 @@ pub(crate) mod tests {
         vm.restore_state(&restored_state, false).unwrap();
 
         let mut resource_allocator = vm.resource_allocator();
-        let gsi_new = resource_allocator.allocate_gsi_msi(1).unwrap()[0];
-        assert_eq!(gsi + 1, gsi_new);
 
+        // The MSI GSI allocator is reset on restore (its allocations are replayed by the devices),
+        // so the previously allocated GSI is free again and is the first one handed out.
+        let gsi_new = resource_allocator.allocate_gsi_msi(1).unwrap()[0];
+        assert_eq!(gsi, gsi_new);
+
+        // Memory allocations, on the other hand, are restored from the serialized state, so the
+        // range allocated before the snapshot is still reserved.
         resource_allocator
             .mmio32_memory
             .allocate(1024, 1024, AllocPolicy::ExactMatch(range))

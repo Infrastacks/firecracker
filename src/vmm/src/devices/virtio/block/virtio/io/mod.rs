@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod async_io;
+pub mod format;
 pub mod sync_io;
 
 use std::fmt::Debug;
 use std::fs::File;
 
 pub use self::async_io::{AsyncFileEngine, AsyncIoError};
+pub use self::format::{DiskImageFormat, VmdkFileEngine, VmdkIoError};
 pub use self::sync_io::{SyncFileEngine, SyncIoError};
 use crate::devices::virtio::block::virtio::PendingRequest;
 use crate::devices::virtio::block::virtio::device::FileEngineType;
@@ -31,6 +33,8 @@ pub enum BlockIoError {
     Sync(SyncIoError),
     /// Async error: {0}
     Async(AsyncIoError),
+    /// VMDK error: {0}
+    Vmdk(VmdkIoError),
 }
 
 impl BlockIoError {
@@ -54,6 +58,16 @@ pub enum FileEngine {
     #[allow(unused)]
     Async(AsyncFileEngine),
     Sync(SyncFileEngine),
+    Vmdk(VmdkFileEngine),
+}
+
+impl From<&FileEngine> for DiskImageFormat {
+    fn from(engine: &FileEngine) -> Self {
+        match engine {
+            FileEngine::Vmdk(_) => DiskImageFormat::Vmdk,
+            FileEngine::Async(_) | FileEngine::Sync(_) => DiskImageFormat::Raw,
+        }
+    }
 }
 
 impl FileEngine {
@@ -70,16 +84,21 @@ impl FileEngine {
         match self {
             FileEngine::Async(engine) => engine.update_file(file).map_err(BlockIoError::Async)?,
             FileEngine::Sync(engine) => engine.update_file(file),
+            FileEngine::Vmdk(_) => {
+                return Err(BlockIoError::Vmdk(VmdkIoError::UnsupportedOperation));
+            }
         };
 
         Ok(())
     }
 
-    #[cfg(test)]
     pub fn file(&self) -> &File {
         match self {
             FileEngine::Async(engine) => engine.file(),
             FileEngine::Sync(engine) => engine.file(),
+            FileEngine::Vmdk(_) => {
+                panic!("file() is not supported for VMDK engine")
+            }
         }
     }
 
@@ -104,6 +123,13 @@ impl FileEngine {
                 Err(err) => Err(RequestError {
                     req,
                     error: BlockIoError::Sync(err),
+                }),
+            },
+            FileEngine::Vmdk(engine) => match engine.read(offset, mem, addr, count) {
+                Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
+                Err(err) => Err(RequestError {
+                    req,
+                    error: BlockIoError::Vmdk(err),
                 }),
             },
         }
@@ -132,6 +158,13 @@ impl FileEngine {
                     error: BlockIoError::Sync(err),
                 }),
             },
+            FileEngine::Vmdk(engine) => match engine.write(offset, mem, addr, count) {
+                Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
+                Err(err) => Err(RequestError {
+                    req,
+                    error: BlockIoError::Vmdk(err),
+                }),
+            },
         }
     }
 
@@ -154,6 +187,40 @@ impl FileEngine {
                     error: BlockIoError::Sync(err),
                 }),
             },
+            FileEngine::Vmdk(engine) => match engine.flush() {
+                Ok(_) => Ok(FileEngineOk::Executed(RequestOk { req, count: 0 })),
+                Err(err) => Err(RequestError {
+                    req,
+                    error: BlockIoError::Vmdk(err),
+                }),
+            },
+        }
+    }
+
+    pub fn discard(
+        &mut self,
+        range: (u64, u32),
+        req: PendingRequest,
+    ) -> Result<FileEngineOk, RequestError<BlockIoError>> {
+        match self {
+            FileEngine::Async(engine) => match engine.discard(range) {
+                Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
+                Err(err) => Err(RequestError {
+                    req,
+                    error: BlockIoError::Async(err),
+                }),
+            },
+            FileEngine::Sync(engine) => match engine.discard(range) {
+                Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
+                Err(err) => Err(RequestError {
+                    req,
+                    error: BlockIoError::Sync(err),
+                }),
+            },
+            FileEngine::Vmdk(_) => Err(RequestError {
+                req,
+                error: BlockIoError::Vmdk(VmdkIoError::WriteNotSupported),
+            }),
         }
     }
 
@@ -161,6 +228,7 @@ impl FileEngine {
         match self {
             FileEngine::Async(engine) => engine.drain(discard).map_err(BlockIoError::Async),
             FileEngine::Sync(_engine) => Ok(()),
+            FileEngine::Vmdk(_engine) => Ok(()),
         }
     }
 
@@ -170,6 +238,7 @@ impl FileEngine {
                 engine.drain_and_flush(discard).map_err(BlockIoError::Async)
             }
             FileEngine::Sync(engine) => engine.flush().map_err(BlockIoError::Sync),
+            FileEngine::Vmdk(engine) => engine.flush().map_err(BlockIoError::Vmdk),
         }
     }
 }
@@ -179,15 +248,16 @@ pub mod tests {
     #![allow(clippy::undocumented_unsafe_blocks)]
     use std::os::unix::ffi::OsStrExt;
 
-    use vm_memory::GuestMemoryRegion;
+    use vm_memory::{GuestMemoryBackend, GuestMemoryError, GuestMemoryRegion};
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
     use crate::devices::virtio::block::virtio::device::FileEngineType;
+    use crate::devices::virtio::block::virtio::io::format::vmdk::tests::create_test_vmdk;
     use crate::utils::u64_to_usize;
     use crate::vmm_config::machine_config::HugePageConfig;
     use crate::vstate::memory;
-    use crate::vstate::memory::{Bitmap, Bytes, GuestMemory, GuestRegionMmapExt};
+    use crate::vstate::memory::{Bitmap, Bytes, GuestRegionMmapExt};
 
     const FILE_LEN: u32 = 1024;
     // 2 pages of memory should be enough to test read/write ops and also dirty tracking.
@@ -223,15 +293,11 @@ pub mod tests {
 
     fn create_mem() -> GuestMemoryMmap {
         GuestMemoryMmap::from_regions(
-            memory::anonymous(
-                [(GuestAddress(0), MEM_LEN)].into_iter(),
-                true,
-                HugePageConfig::None,
-            )
-            .unwrap()
-            .into_iter()
-            .map(|region| GuestRegionMmapExt::dram_from_mmap_region(region, 0))
-            .collect(),
+            memory::anonymous(&[(GuestAddress(0), MEM_LEN)], true, HugePageConfig::None)
+                .unwrap()
+                .into_iter()
+                .map(|region| GuestRegionMmapExt::dram_from_mmap_region(region, 0))
+                .collect(),
         )
         .unwrap()
     }
@@ -336,6 +402,85 @@ pub mod tests {
     }
 
     #[test]
+    fn test_sync_dirty_tracking() {
+        let temp_file = TempFile::new().unwrap();
+        // A second, write-only handle on the same file, for the failing read below.
+        let write_only = std::fs::OpenOptions::new()
+            .write(true)
+            .open(temp_file.as_path())
+            .unwrap();
+        let mut engine =
+            FileEngine::from_file(temp_file.into_file(), FileEngineType::Sync).unwrap();
+        let data = vmm_sys_util::rand::rand_alphanumerics(FILE_LEN as usize)
+            .as_bytes()
+            .to_vec();
+        let mem = create_mem();
+        mem.write(&data, GuestAddress(0)).unwrap();
+        assert_sync_execution!(
+            engine.write(
+                0,
+                &mem,
+                GuestAddress(0),
+                FILE_LEN,
+                PendingRequest::default()
+            ),
+            FILE_LEN
+        );
+
+        // A read into the second page marks that page and not the first.
+        let mem = create_mem();
+        let addr = GuestAddress(4096);
+        assert_sync_execution!(
+            engine.read(0, &mem, addr, FILE_LEN, PendingRequest::default()),
+            FILE_LEN
+        );
+        check_clean_mem(&mem, GuestAddress(0), 4096);
+        check_dirty_mem(&mem, addr, FILE_LEN);
+
+        // A read past the end of the file fails after reading what there is, and marks only
+        // that: the file ends in the first page, so the second page stays clean.
+        let mem = create_mem();
+        let too_long = FILE_LEN + 4096;
+        match engine.read(
+            0,
+            &mem,
+            GuestAddress(0),
+            too_long,
+            PendingRequest::default(),
+        ) {
+            Err(err) => assert!(matches!(
+                err.error,
+                BlockIoError::Sync(SyncIoError::Transfer(GuestMemoryError::IOError(_)))
+            )),
+            Ok(_) => panic!("read past the end of the file succeeded"),
+        }
+        let mut buf = vec![0u8; FILE_LEN as usize];
+        mem.read_slice(&mut buf, GuestAddress(0)).unwrap();
+        assert_eq!(buf, data.as_slice());
+        check_dirty_mem(&mem, GuestAddress(0), FILE_LEN);
+        check_clean_mem(&mem, GuestAddress(4096), 4096);
+
+        // A `read` that fails outright writes nothing, so nothing is marked: on the write-only
+        // handle `read` fails with EBADF on the first call.
+        let mut engine = FileEngine::from_file(write_only, FileEngineType::Sync).unwrap();
+        let mem = create_mem();
+        match engine.read(
+            0,
+            &mem,
+            GuestAddress(0),
+            2 * 4096,
+            PendingRequest::default(),
+        ) {
+            Err(err) => assert!(matches!(
+                err.error,
+                BlockIoError::Sync(SyncIoError::Transfer(GuestMemoryError::IOError(_)))
+            )),
+            Ok(_) => panic!("read from a write-only file succeeded"),
+        }
+        check_clean_mem(&mem, GuestAddress(0), 2 * 4096);
+    }
+
+    #[test]
     fn test_async() {
         // Create backing file.
         let file = TempFile::new().unwrap().into_file();
@@ -391,5 +536,51 @@ pub mod tests {
 
         engine.drain(true).unwrap();
         engine.drain_and_flush(true).unwrap();
+    }
+
+    #[test]
+    fn test_vmdk() {
+        let (_dir, descriptor) = create_test_vmdk("extent", 0);
+        let mut engine = FileEngine::Vmdk(VmdkFileEngine::from_path(&descriptor).unwrap());
+        let mem = create_mem();
+
+        assert_sync_execution!(
+            engine.read(0, &mem, GuestAddress(0), 512, PendingRequest::default()),
+            512
+        );
+        assert!(matches!(
+            engine
+                .read(
+                    0,
+                    &mem,
+                    GuestAddress(MEM_LEN as u64),
+                    512,
+                    PendingRequest::default()
+                )
+                .unwrap_err()
+                .error,
+            BlockIoError::Vmdk(VmdkIoError::GuestMemory(_))
+        ));
+        assert!(matches!(
+            engine
+                .write(0, &mem, GuestAddress(0), 512, PendingRequest::default())
+                .unwrap_err()
+                .error,
+            BlockIoError::Vmdk(VmdkIoError::WriteNotSupported)
+        ));
+        assert_sync_execution!(engine.flush(PendingRequest::default()), 0);
+        assert!(matches!(
+            engine
+                .discard((0, 512), PendingRequest::default())
+                .unwrap_err()
+                .error,
+            BlockIoError::Vmdk(VmdkIoError::WriteNotSupported)
+        ));
+        engine.drain(true).unwrap();
+        engine.drain_and_flush(true).unwrap();
+        assert!(matches!(
+            engine.update_file_path(File::open(descriptor).unwrap()),
+            Err(BlockIoError::Vmdk(VmdkIoError::UnsupportedOperation))
+        ));
     }
 }

@@ -1,6 +1,7 @@
 // Copyright 2024 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cfg_select;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,14 +20,16 @@ use gdbstub::target::ext::breakpoints::{
 };
 use gdbstub::target::ext::thread_extra_info::{ThreadExtraInfo, ThreadExtraInfoOps};
 use gdbstub::target::{Target, TargetError, TargetResult};
-#[cfg(target_arch = "aarch64")]
-use gdbstub_arch::aarch64::AArch64 as GdbArch;
-#[cfg(target_arch = "aarch64")]
-use gdbstub_arch::aarch64::reg::AArch64CoreRegs as CoreRegs;
-#[cfg(target_arch = "x86_64")]
-use gdbstub_arch::x86::X86_64_SSE as GdbArch;
-#[cfg(target_arch = "x86_64")]
-use gdbstub_arch::x86::reg::X86_64CoreRegs as CoreRegs;
+cfg_select! {
+    target_arch = "aarch64" => {
+        use gdbstub_arch::aarch64::AArch64 as GdbArch;
+        use gdbstub_arch::aarch64::reg::AArch64CoreRegs as CoreRegs;
+    }
+    target_arch = "x86_64" => {
+        use gdbstub_arch::x86::X86_64_SSE as GdbArch;
+        use gdbstub_arch::x86::reg::X86_64CoreRegs as CoreRegs;
+    }
+}
 use vm_memory::{Bytes, GuestAddress, GuestMemoryError};
 
 use super::arch;
@@ -73,25 +76,25 @@ pub enum GdbTargetError {
     GdbThreadError,
     /// VMM locking error
     VmmLockError,
-    /// Vcpu send event error
+    /// Vcpu send event error: {0}
     VcpuSendEventError(#[from] VcpuSendEventError),
-    /// Recieve error from Vcpu channel
+    /// Recieve error from Vcpu channel: {0}
     VcpuRecvError(#[from] RecvError),
     /// TID Conversion error
     TidConversionError,
-    /// KVM set guest debug error
+    /// KVM set guest debug error: {0}
     KvmIoctlsError(#[from] kvm_ioctls::Error),
     /// Gva no translation available
     GvaTranslateError,
     /// Conversion error with cpu rflags
     RegFlagConversionError,
     #[cfg(target_arch = "aarch64")]
-    /// Error retrieving registers from a Vcpu
+    /// Error retrieving registers from a Vcpu: {0}
     ReadRegisterError(#[from] AarchVcpuError),
     #[cfg(target_arch = "aarch64")]
     /// Error retrieving registers from a register vec.
     ReadRegisterVecError,
-    /// Error while reading/writing to guest memory
+    /// Error while reading/writing to guest memory: {0}
     GuestMemoryError(#[from] GuestMemoryError),
 }
 

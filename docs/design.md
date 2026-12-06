@@ -18,7 +18,7 @@ Firecracker virtual machine manager (VMM).
 
 1. Firecracker can safely run workloads from different customers on the same
    machine.
-1. Customers can create microVMs with any combination of vCPU (up to 32) and
+1. Customers can create microVMs with any combination of vCPU (up to 64) and
    memory to match their application requirements.
 1. Firecracker microVMs can oversubscribe host CPU and memory. The degree of
    oversubscription is controlled by customers, who may factor in workload
@@ -78,6 +78,13 @@ them, there are one or more vCPU threads (one per guest CPU core). They are
 created via KVM and run the `KVM_RUN` main loop. They execute synchronous I/O
 and memory-mapped I/O operations on devices models.
 
+All device emulation on the VMM thread is driven by a single epoll-based event
+loop, which also picks up the requests forwarded by the API thread. When the
+microVM is paused through the API, the VMM thread stops polling that event loop
+and only serves API requests until it is resumed. A `Paused` microVM therefore
+has neither its vCPUs nor its device models running (see
+[snapshot support](snapshotting/snapshot-support.md#pausing-the-microvm)).
+
 ### Threat Containment
 
 From a security perspective, all vCPU threads are considered to be running
@@ -94,6 +101,12 @@ Firecracker does not perform any network traffic filtering. All egress traffic
 from a guest is therefore considered untrusted, and should be filtered at the
 host-level.
 
+The host, the API client and the snapshot files a microVM is restored from are
+trusted. Firecracker performs only basic sanity checks on snapshot files and
+does not defend against crafted ones, so they must be protected like any other
+privileged input. See
+[Snapshot files management](snapshotting/snapshot-support.md#snapshot-files-management).
+
 ![Firecracker Threat Containment](images/firecracker_threat_containment.png?raw=true "Firecracker Threat Containment")
 
 ## Components and Features
@@ -107,6 +120,10 @@ Net and VirtIO Block devices. It also exposes a serial console and partial
 keyboard controller, the latter being used by guests to reset the VM (either
 soft or hard reset). Within Firecracker, the purpose of the I8042 device is to
 signal the microVM that the guest has requested a reboot.
+
+Guests can also be given direct access to host PCI devices via VFIO (see
+[Device Passthrough](device-passthrough.md)). Such devices are not emulated by
+Firecracker.
 
 In addition to the Firecracker provided device models, guests also see the
 Programmable Interrupt Controllers (PICs), the I/O Advanced Programmable

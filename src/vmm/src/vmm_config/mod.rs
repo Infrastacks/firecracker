@@ -1,9 +1,6 @@
 // Copyright 2018 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::convert::{From, TryInto};
-use std::io;
-
 use serde::{Deserialize, Serialize};
 
 use crate::devices::virtio::device::VirtioDeviceType;
@@ -16,8 +13,12 @@ use crate::vmm_config::pmem::PmemConfig;
 pub mod balloon;
 /// Wrapper for configuring the microVM boot source.
 pub mod boot_source;
+/// Wrapper for configuring the device passthrough devices.
+pub mod device_passthrough;
 /// Wrapper for configuring the block devices.
 pub mod drive;
+/// Wrapper for enclave-specific configuration.
+pub mod enclave;
 /// Wrapper for configuring the entropy device attached to the microVM.
 pub mod entropy;
 /// Wrapper over the microVM general information attached to the microVM.
@@ -62,6 +63,15 @@ impl HotplugDeviceConfig {
             Self::Block(_) => VirtioDeviceType::Block,
             Self::Pmem(_) => VirtioDeviceType::Pmem,
             Self::Net(_) => VirtioDeviceType::Net,
+        }
+    }
+
+    /// Whether this device is served by a vhost-user backend, which needs guest
+    /// memory it can map by fd.
+    pub(crate) fn is_vhost_user(&self) -> bool {
+        match self {
+            Self::Block(cfg) => cfg.is_vhost_user(),
+            Self::Pmem(_) | Self::Net(_) => false,
         }
     }
 }
@@ -148,12 +158,10 @@ impl From<Option<RateLimiterConfig>> for RateLimiterUpdate {
     }
 }
 
-impl TryInto<RateLimiter> for RateLimiterConfig {
-    type Error = io::Error;
-
-    fn try_into(self) -> Result<RateLimiter, Self::Error> {
-        let bw = self.bandwidth.unwrap_or_default();
-        let ops = self.ops.unwrap_or_default();
+impl From<RateLimiterConfig> for RateLimiter {
+    fn from(cfg: RateLimiterConfig) -> Self {
+        let bw = cfg.bandwidth.unwrap_or_default();
+        let ops = cfg.ops.unwrap_or_default();
         RateLimiter::new(
             bw.size,
             bw.one_time_burst.unwrap_or(0),
@@ -195,6 +203,29 @@ mod tests {
     const REFILL_TIME: u64 = 1000;
 
     #[test]
+    fn test_hotplug_is_vhost_user() {
+        let block = |socket: Option<&str>| crate::vmm_config::drive::BlockDeviceConfig {
+            path_on_host: socket.is_none().then(|| String::from("/dev/null")),
+            socket: socket.map(String::from),
+            ..Default::default()
+        };
+
+        assert!(HotplugDeviceConfig::Block(block(Some("/tmp/vhost.sock"))).is_vhost_user());
+        assert!(!HotplugDeviceConfig::Block(block(None)).is_vhost_user());
+        // Only block has a vhost-user variant today.
+        let net = crate::vmm_config::net::NetworkInterfaceConfig {
+            iface_id: String::from("eth0"),
+            host_dev_name: String::from("tap0"),
+            guest_mac: None,
+            mtu: None,
+            rx_rate_limiter: None,
+            tx_rate_limiter: None,
+            dmb_size_mib: None,
+        };
+        assert!(!HotplugDeviceConfig::Net(net).is_vhost_user());
+    }
+
+    #[test]
     fn test_rate_limiter_configs() {
         let rlconf = RateLimiterConfig {
             bandwidth: Some(TokenBucketConfig {
@@ -208,7 +239,7 @@ mod tests {
                 refill_time: REFILL_TIME * 2,
             }),
         };
-        let rl: RateLimiter = rlconf.try_into().unwrap();
+        let rl: RateLimiter = rlconf.into();
         assert_eq!(rl.bandwidth().unwrap().capacity(), SIZE);
         assert_eq!(rl.bandwidth().unwrap().one_time_burst(), ONE_TIME_BURST);
         assert_eq!(rl.bandwidth().unwrap().refill_time_ms(), REFILL_TIME);
@@ -232,7 +263,7 @@ mod tests {
             bandwidth: Some(bw_tb_cfg),
             ops: None,
         };
-        let rl: RateLimiter = rl_conf.try_into().unwrap();
+        let rl: RateLimiter = rl_conf.into();
         let generated_rl_conf = RateLimiterConfig::from(&rl);
         assert_eq!(generated_rl_conf, rl_conf);
         assert_eq!(generated_rl_conf.into_option(), Some(rl_conf));

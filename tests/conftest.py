@@ -32,15 +32,28 @@ import pytest
 
 import host_tools.cargo_build as build_tools
 from framework import defs, utils
-from framework.artifacts import disks, kernel_params
+from framework.artifacts import ALL_GUEST_KERNELS, disks
 from framework.defs import ARTIFACT_DIR, DEFAULT_BINARY_DIR
-from framework.microvm import HugePagesConfig, MicroVMFactory, SnapshotType
+from framework.microvm import MicroVMFactory, SnapshotType
 from framework.properties import global_props
-from framework.utils_cpu_templates import (
-    custom_cpu_templates_params,
-    get_cpu_template_name,
-    static_cpu_templates_params,
+from framework.utils_cpu_templates import get_cpu_template_name
+from framework.utils_hugepages import HugePagesConfig
+from framework.utils_vfio import (
+    NVME_PCI_CLASS,
+    vfio_nvme_check_unused,
+    vfio_nvme_driver_name,
+    vfio_nvme_find_pci_device,
+    vfio_nvme_pci_class,
+    vfio_nvme_rebind,
+    vfio_nvme_unbind,
 )
+from framework.vm_backend import (
+    available_vm_backend_params,
+    available_vm_backends,
+    get_vm_backend,
+    vm_backend_probe_report,
+)
+from framework.vm_lifecycle import VmLifecycle
 from host_tools.metrics import get_metrics_logger
 from host_tools.network import NetNs
 
@@ -64,6 +77,23 @@ if _libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
     raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER) failed")
 
 
+def reap_orphaned_children():
+    """Reap descendants that have reparented to this subreaper session.
+
+    Non-blocking; safe to call repeatedly. Returns the number reaped.
+    """
+    reaped = 0
+    while True:
+        try:
+            pid, _status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            break
+        if pid == 0:
+            break
+        reaped += 1
+    return reaped
+
+
 METRICS = get_metrics_logger()
 PHASE_REPORT_KEY = pytest.StashKey[dict[str, pytest.CollectReport]]()
 
@@ -84,6 +114,20 @@ def pytest_addoption(parser):
         type=Path,
     )
 
+    parser.addoption(
+        "--vfio-nvme",
+        action="store",
+        help="NVMe block device (e.g. /dev/sdf) or PCI SBDF (e.g. 0003:13:00.0) to bind to "
+        "vfio-pci for VFIO passthrough tests",
+        default=None,
+    )
+
+    parser.addoption(
+        "--all-snapshot-artifacts",
+        action="store_true",
+        help="Restore every snapshot from a same-instance tarball without filtering CPU templates",
+    )
+
 
 def pytest_report_header():
     """Pytest hook to print relevant metadata in the logs"""
@@ -91,8 +135,60 @@ def pytest_report_header():
         [
             f"EC2 AMI: {global_props.ami}",
             f"EC2 Instance ID: {global_props.instance_id}",
+            *vm_backend_probe_report(),
         ]
     )
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    """Remove unsupported VM parameterisations from collection.
+
+    Fail cleanly when selected tests require a VM backend but this host has
+    none. Otherwise deselect what cannot run here: availability is a host
+    fact decided below, and each backend answers for the parametrisations it
+    cannot express.
+    """
+    available_backends = set(available_vm_backends())
+    if not available_backends and any(
+        "vm_backend" in getattr(item, "fixturenames", ()) for item in items
+    ):
+        pytest.exit(
+            "No VM backends are available on this host\n"
+            + "\n".join(vm_backend_probe_report()),
+            returncode=5,
+        )
+
+    selected = []
+    deselected = []
+
+    for item in items:
+        callspec = getattr(item, "callspec", None)
+        params = callspec.params if callspec is not None else {}
+        backend = params.get("vm_backend")
+
+        # Tests that don't require a VM to run (e.g. style tests) should always be collected.
+        if backend is None:
+            selected.append(item)
+            continue
+
+        backend = get_vm_backend(backend)
+        if backend not in available_backends:
+            deselected.append(item)
+        elif backend.deselect_reason(
+            kernel=params.get("guest_kernel"),
+            pci_enabled=params.get("pci_enabled"),
+            huge_pages=params.get("huge_pages"),
+            lifecycle=params.get("uvm_lifecycle"),
+            cpu_template=params.get("cpu_template"),
+        ):
+            deselected.append(item)
+        else:
+            selected.append(item)
+
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = selected
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
@@ -128,6 +224,17 @@ def record_props(request, record_property):
     # Extract attributes from the docstrings
     function_docstring = inspect.getdoc(request.function)
     record_property("description", function_docstring)
+
+
+@pytest.fixture(scope="function")
+def reap_orphans():
+    """Reap orphaned descendants after each test.
+
+    Teardown runs after the microVM is killed because `microvm_factory`
+    depends on this fixture (fixtures finalize in reverse setup order).
+    """
+    yield
+    reap_orphaned_children()
 
 
 def pytest_runtest_logreport(report):
@@ -211,7 +318,7 @@ def metrics(results_dir, request):
     yield metrics_logger
     metrics_logger.flush()
     if results_dir:
-        metrics_logger.store_data(results_dir)
+        metrics_logger.store_data(results_dir, nodeid=request.node.nodeid)
 
 
 @pytest.fixture
@@ -261,20 +368,6 @@ def bin_vmclock_path(test_fc_session_root_path):
     vmclock_helper_bin_path = os.path.join(test_fc_session_root_path, "vmclock")
     build_tools.gcc_compile("host_tools/vmclock.c", vmclock_helper_bin_path)
     yield vmclock_helper_bin_path
-
-
-@pytest.fixture(scope="session")
-def change_net_config_space_bin(test_fc_session_root_path):
-    """Build a binary that changes the MMIO config space."""
-    change_net_config_space_bin = os.path.join(
-        test_fc_session_root_path, "change_net_config_space"
-    )
-    build_tools.gcc_compile(
-        "host_tools/change_net_config_space.c",
-        change_net_config_space_bin,
-        extra_flags="-static",
-    )
-    yield change_net_config_space_bin
 
 
 @pytest.fixture(scope="session")
@@ -378,8 +471,16 @@ def netns_factory(worker_id):
 
 
 @pytest.fixture()
-def microvm_factory(request, record_property, results_dir, netns_factory):
-    """Fixture to create microvms simply."""
+# pylint: disable=unused-argument
+def microvm_factory(
+    request, record_property, results_dir, netns_factory, reap_orphans, vm_backend
+):
+    """Fixture to create microvms simply.
+
+    `reap_orphans` is requested only for teardown ordering (reaping runs
+    after the VMs are killed), so it is intentionally not referenced in
+    the body.
+    """
 
     binary_dir = request.config.getoption("--binary-dir") or DEFAULT_BINARY_DIR
     if isinstance(binary_dir, str):
@@ -404,76 +505,91 @@ def microvm_factory(request, record_property, results_dir, netns_factory):
         binary_dir,
         netns_factory=netns_factory,
         custom_cpu_template=custom_cpu_template,
+        backend=vm_backend,
     )
     yield uvm_factory
 
-    # if the test failed, save important files from the root of the uVM into `test_results` for troubleshooting
-    report = request.node.stash[PHASE_REPORT_KEY]
-    if "call" in report and report["call"].failed:
-        dump_full = os.environ.get("FC_TEST_DUMP_ON_FAILURE") == "1"
-        for uvm in uvm_factory.vms:
-            # This is best effort. We want to proceed even if the VM is not responding.
-            try:
-                uvm.flush_metrics()
-            except:  # pylint: disable=bare-except
-                pass
+    try:
+        # if the test failed, save important files from the root of the uVM into `test_results` for troubleshooting
+        report = request.node.stash[PHASE_REPORT_KEY]
+        if "call" in report and report["call"].failed:
+            dump_full = os.environ.get("FC_TEST_DUMP_ON_FAILURE") == "1"
+            for uvm in uvm_factory.vms:
+                # This is best effort. We want to proceed even if the VM is not responding.
+                try:
+                    uvm.flush_metrics()
+                except:  # pylint: disable=bare-except
+                    pass
 
-            uvm_data = results_dir / uvm.id
-            uvm_data.mkdir()
-            uvm_data.joinpath("host-dmesg.log").write_text(
-                utils.run_cmd(["dmesg", "-dPx"]).stdout
-            )
-            if Path(uvm.screen_log).exists():
-                shutil.copy(uvm.screen_log, uvm_data)
-
-            if not dump_full:
-                continue
-
-            try:
-                uvm.snapshot_full(
-                    mem_path="post_failure.mem", vmstate_path="post_failure.vmstate"
+                uvm_data = results_dir / uvm.id
+                uvm_data.mkdir()
+                uvm_data.joinpath("host-dmesg.log").write_text(
+                    utils.run_cmd(["dmesg", "-dPx"]).stdout
                 )
-            except:  # pylint: disable=bare-except
-                pass
+                if Path(uvm.screen_log).exists():
+                    shutil.copy(uvm.screen_log, uvm_data)
 
-            shutil.copy(ARTIFACT_DIR / "id_rsa", uvm_data)
-
-            uvm_root = Path(uvm.chroot())
-            for item in os.listdir(uvm_root):
-                src = uvm_root / item
-                if not os.path.isfile(src):
+                if not dump_full:
                     continue
-                dst = uvm_data / item
-                shutil.copy(src, dst)
 
-    uvm_factory.kill()
+                # A full snapshot writes all of the guest memory into the chroot.
+                # Skip it if it does not fit in /srv, so that it does not fill up
+                # the tmpfs and fail the tests running in parallel.
+                free_bytes = shutil.disk_usage(uvm.chroot()).free
+                if (uvm.mem_size_bytes or 0) < free_bytes:
+                    try:
+                        uvm.snapshot_full(
+                            mem_path="post_failure.mem",
+                            vmstate_path="post_failure.vmstate",
+                        )
+                    except:  # pylint: disable=bare-except
+                        pass
+
+                shutil.copy(ARTIFACT_DIR / "id_rsa", uvm_data)
+
+                uvm_root = Path(uvm.chroot())
+                for item in os.listdir(uvm_root):
+                    src = uvm_root / item
+                    if not os.path.isfile(src):
+                        continue
+                    dst = uvm_data / item
+                    # Copy with read() and write() instead of shutil.copy(). The
+                    # latter uses sendfile(), which on host kernels older than
+                    # 5.18 allocates the holes of a sparse file when reading it
+                    # from a tmpfs, so copying a diff snapshot out of the chroot
+                    # could fill up /srv.
+                    with open(src, "rb") as fsrc, open(dst, "wb") as fdst:
+                        shutil.copyfileobj(fsrc, fdst)
+                    shutil.copymode(src, dst)
+    finally:
+        # Kill the microVMs and remove their chroots even if saving the files
+        # above failed. Otherwise the chroots stay in /srv, the tmpfs all workers
+        # share, for the rest of the session.
+        uvm_factory.kill()
 
 
-@pytest.fixture(params=custom_cpu_templates_params())
-def custom_cpu_template(request, record_property):
-    """Return all dummy custom CPU templates supported by the vendor."""
-    record_property("custom_cpu_template", request.param["name"])
-    return request.param
+@pytest.fixture
+def cpu_template(request, record_property):
+    """CPU template applied to the VM in `uvm_configured`. Default: None.
 
-
-@pytest.fixture(
-    params=[
-        pytest.param(None, id="NO_CPU_TMPL"),
-        *static_cpu_templates_params(),
-        *custom_cpu_templates_params(),
-    ],
-)
-def cpu_template_any(request, record_property):
-    """This fixture combines no template, static and custom CPU templates"""
-    record_property(
-        "cpu_template", get_cpu_template_name(request.param, with_type=True)
-    )
-    return request.param
+    Override with parametrize("cpu_template", ALL_CPU_TEMPLATES |
+    STATIC_CPU_TEMPLATES | CUSTOM_CPU_TEMPLATES | [<dict>], indirect=True),
+    or use `@pin_cpu_template(...)`.
+    """
+    template = getattr(request, "param", None)
+    record_property("cpu_template", get_cpu_template_name(template, with_type=True))
+    return template
 
 
 @pytest.fixture(params=["Sync", "Async"])
 def io_engine(request):
     """All supported io_engines"""
+    return request.param
+
+
+@pytest.fixture(params=[None, 1], ids=["inline", "threaded"])
+def num_queues(request):
+    """Block device queue count. `None` keeps the queue on the VMM thread."""
     return request.param
 
 
@@ -517,136 +633,22 @@ def results_dir(request, pytestconfig):
     return results_dir
 
 
-def guest_kernel_fxt(request, record_property):
-    """Return all supported guest kernels."""
-    kernel = request.param
-    if kernel is None:
-        pytest.fail(f"No kernel artifacts found in {ARTIFACT_DIR}")
-    # vmlinux-5.10.167 -> linux-5.10
-    prop = kernel.stem[2:]
-    record_property("guest_kernel", prop)
-    return kernel
-
-
-# Fixtures for all guest kernels, and specific versions
-guest_kernel = pytest.fixture(guest_kernel_fxt, params=kernel_params("vmlinux-*"))
-guest_kernel_acpi = pytest.fixture(
-    guest_kernel_fxt,
-    params=filter(
-        lambda kernel: "no-acpi" not in kernel.id, kernel_params("vmlinux-*")
-    ),
-)
-guest_kernel_linux_5_10 = pytest.fixture(
-    guest_kernel_fxt,
-    params=filter(
-        lambda kernel: "no-acpi" not in kernel.id, kernel_params("vmlinux-5.10*")
-    ),
-)
-guest_kernel_linux_6_1 = pytest.fixture(
-    guest_kernel_fxt,
-    params=kernel_params("vmlinux-6.1*"),
-)
-guest_kernel_default = guest_kernel_linux_6_1
-
-
-def match_rootfs_to_kernel(request):
-    """For 5.10, use Ubuntu as rootfs, otherwise use AL2023.
-    Reason: AL2023 does not officially support 5.10"""
-    for name in request.fixturenames:
-        if name.startswith("guest_kernel"):
-            kernel = request.getfixturevalue(name)
-            if kernel and kernel.stem[2:] == "linux-5.10":
-                return "ubuntu"
-            break
-    return "amazonlinux"
-
-
 @pytest.fixture
-def rootfs(request):
-    """Return a read-only rootfs. Ubuntu for 5.10, AL2023 for 6.1."""
-    distro = match_rootfs_to_kernel(request)
-    disk_list = disks(f"{distro}*.squashfs")
-    if not disk_list:
-        pytest.fail(f"No {distro} squashfs found in {ARTIFACT_DIR}")
-    return disk_list[0]
-
-
-@pytest.fixture
-def rootfs_rw(request):
-    """Return a writeable rootfs. Ubuntu for 5.10, AL2023 for 6.1."""
-    distro = match_rootfs_to_kernel(request)
-    disk_list = disks(f"{distro}*.ext4")
-    if not disk_list:
-        pytest.fail(f"No {distro} ext4 found in {ARTIFACT_DIR}")
-    return disk_list[0]
-
-
-@pytest.fixture
-def uvm_plain(microvm_factory, guest_kernel_default, rootfs, pci_enabled):
-    """Create a vanilla VM, non-parametrized"""
-    return microvm_factory.build(guest_kernel_default, rootfs, pci=pci_enabled)
-
-
-@pytest.fixture
-def uvm_plain_acpi(microvm_factory, guest_kernel_acpi, rootfs, pci_enabled):
-    """Create a vanilla VM, non-parametrized"""
-    return microvm_factory.build(guest_kernel_acpi, rootfs, pci=pci_enabled)
-
-
-@pytest.fixture
-def uvm_plain_rw(microvm_factory, guest_kernel_default, rootfs_rw):
-    """Create a vanilla VM, non-parametrized"""
-    return microvm_factory.build(guest_kernel_default, rootfs_rw)
-
-
-@pytest.fixture
-def uvm_nano(uvm_plain):
-    """A preconfigured uvm with 2vCPUs and 256MiB of memory
-    ready to .start()
-    """
-    uvm_plain.spawn()
-    uvm_plain.basic_config(vcpu_count=2, mem_size_mib=256)
-    return uvm_plain
-
-
-@pytest.fixture()
 def artifact_dir():
     """Return the location of the CI artifacts"""
     return defs.ARTIFACT_DIR
 
 
 @pytest.fixture
-def uvm_plain_any(microvm_factory, guest_kernel, rootfs, pci_enabled):
-    """All guest kernels
-    kernel: all
-    rootfs: Ubuntu for 5.10, AL2023 for 6.1
-    """
-    return microvm_factory.build(guest_kernel, rootfs, pci=pci_enabled)
-
-
-guest_kernel_6_1_debug = pytest.fixture(
-    guest_kernel_fxt,
-    params=kernel_params("vmlinux-6.1*", artifact_dir=defs.ARTIFACT_DIR / "debug"),
-)
-guest_kernel_default_debug = guest_kernel_6_1_debug
-
-
-@pytest.fixture
-def uvm_plain_debug(microvm_factory, guest_kernel_default_debug, rootfs_rw):
-    """VM running a kernel with debug/trace Kconfig options"""
-    return microvm_factory.build(guest_kernel_default_debug, rootfs_rw)
-
-
-@pytest.fixture
-def vcpu_count():
+def vcpu_count(request):
     """Return default vcpu_count. Use indirect parametrization to override."""
-    return 2
+    return getattr(request, "param", 2)
 
 
 @pytest.fixture
-def mem_size_mib():
+def mem_size_mib(request):
     """Return memory size. Use indirect parametrization to override."""
-    return 256
+    return getattr(request, "param", 256)
 
 
 @pytest.fixture(params=[True, False], ids=["PCI_ON", "PCI_OFF"])
@@ -655,138 +657,265 @@ def pci_enabled(request):
     yield request.param
 
 
-@pytest.fixture(
-    params=[HugePagesConfig.NONE, HugePagesConfig.HUGETLBFS_2MB],
-    ids=["NO_HUGE_PAGES", "2M_HUGE_PAGES"],
-)
+@pytest.fixture
+def pcie_hotplug_ports(request):
+    """Number of PCIe root ports to reserve for hot-plug."""
+    return getattr(request, "param", 0)
+
+
+@pytest.fixture
 def huge_pages(request):
     """Fixture that allows configuring whether a microVM will have huge pages enabled or not"""
-    yield request.param
+    return getattr(request, "param", HugePagesConfig.NONE)
 
 
-def uvm_booted(
-    microvm_factory,
-    guest_kernel,
-    rootfs,
-    cpu_template,
-    pci_enabled,
-    vcpu_count=2,
-    mem_size_mib=256,
+@pytest.fixture(scope="session")
+def vfio_nvme(request):
+    """
+    SBDF of the `--vfio-nvme` device, bound to vfio-pci for the session.
+    Afterwards the device is handed back to the host driver. In CI it is left
+    without a driver instead, since cancelled builds leave it on vfio-pci and
+    later runs must still find it.
+    """
+    device = request.config.getoption("--vfio-nvme")
+    if device is None:
+        pytest.skip("No VFIO device configured (set --vfio-nvme)")
+    # Only 1 VFIO device is available, so tests using it can not run in parallel
+    worker_count = os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1")
+    assert worker_count == "1", f"VFIO tests can not run on {worker_count} workers"
+
+    is_ci = os.environ.get("BUILDKITE") == "true"
+    pci_device_path = vfio_nvme_find_pci_device(device, allow_unclaimed=is_ci)
+    pci_class = vfio_nvme_pci_class(pci_device_path)
+    assert pci_class == NVME_PCI_CLASS, f"{device} is not an NVMe PCI device"
+    vfio_nvme_check_unused(pci_device_path)
+
+    try:
+        if vfio_nvme_driver_name(pci_device_path) != "vfio-pci":
+            vfio_nvme_rebind(pci_device_path, "vfio-pci")
+        driver_name = vfio_nvme_driver_name(pci_device_path)
+        assert driver_name == "vfio-pci", f"Can not bind {device} to vfio-pci"
+        yield pci_device_path.name
+    finally:
+        if is_ci:
+            # `driver_override` stays set, so the host driver does not claim
+            # the device before the next run
+            vfio_nvme_unbind(pci_device_path)
+        else:
+            vfio_nvme_rebind(pci_device_path, "")
+
+
+@pytest.fixture(params=available_vm_backend_params())
+def vm_backend(request, record_property):
+    """Backend used by the `uvm*` fixtures.
+
+    By default a test is auto-multiplied only over the backends this host can
+    actually run (`available_vm_backends`), so e.g. a KVM-only host generates no
+    enclave variants. A test pinned with `pin_vm_backend` to a backend the host
+    lacks is deselected during collection, so an unavailable backend reaching
+    fixture setup means that filtering failed: fail loudly rather than skip.
+    """
+    if request.param not in available_vm_backends():
+        pytest.fail(f"Backend {request.param!r} not available on this host")
+    backend = get_vm_backend(request.param)
+    record_property("vm_backend", str(backend))
+    return backend
+
+
+# =============================================================================
+# Composable uvm fixture system
+# =============================================================================
+#
+# Tests get a microVM by requesting one of:
+#
+#   uvm             — a built (chroot only) microVM
+#   uvm_configured  — spawned + basic_config + cpu_template applied
+#   uvm_booted      — uvm_configured + add_net_iface + start (ready to ssh)
+#   uvm_restored    — uvm_booted, snapshotted, restored from the snapshot
+#   uvm_any         — booted or restored, parametrized via `uvm_lifecycle`
+#
+# Each consumer fixture is composed from independent dimension fixtures with
+# defaults baked into their bodies. Override a dim with
+# `@pytest.mark.parametrize(<dim>, [...], indirect=True)` or use the helpers
+# from `framework.artifacts` (`pin_guest_kernel`, `pin_rootfs_mode`,
+# `pin_pci`), `framework.vm_backend` (`pin_vm_backend`), and
+# `framework.utils_cpu_templates` (`pin_cpu_template`).
+#
+# Module-level `pytestmark` works for tests that don't override that same
+# dim per-test — pytest's parametrize markers do NOT merge: a pytestmark +
+# per-test parametrize on the same argname raises "duplicate parametrization".
+#
+# Modules may also customise a lifecycle *stage* by defining a fixture with
+# the same name as `uvm_configured` or `uvm_booted` (fixture shadowing).
+# Pytest resolves the module-local fixture when the shared later stages
+# (`uvm_restored`, `uvm_any`) request that name, so booted and restored
+# variants both pick up the customisation. The override may request the
+# stage it replaces (same-name chaining) to decorate rather than
+# reimplement it, e.g. `def uvm_booted(uvm_booted): ...`.
+#
+# Shadow a stage only when every lifecycle-aware test in the module wants
+# the identical customisation; files with several boot configurations
+# should keep explicitly named fixtures. Prefer overriding a dimension
+# over shadowing a stage when the customisation is a plain configuration
+# value with an existing dimension; knobs too rare to be worth a dimension
+# (e.g. `boot_args`) shadow `uvm_configured` instead. See `test_rng.py`
+# (stage overrides), `test_sysgenid.py` (stage decoration) and
+# `test_fips.py` (custom boot args via a `uvm_configured` override).
+#
+# Backend ownership is local to the test file or test case: by default tests run
+# on every VM backend, and KVM-only coverage should opt out with
+# `pin_vm_backend(VM_BACKEND_KVM)`.
+#
+# Dimensions:
+#   guest_kernel  Logical guest kernel variant                 auto-multiplied
+#                                                              over ALL_GUEST_KERNELS
+#   rootfs_mode   "ro" | "rw"                                  default "ro"
+#   rootfs        Path to a rootfs disk, composed from         (composed)
+#                 guest_kernel + rootfs_mode (Ubuntu for 5.10, AL2023 otherwise)
+#   pci_enabled   True / False                                 auto-multiplied;
+#                                                              enclaves PCI_ON only
+#   vm_backend    "kvm" | "enclave-direct" |                   auto-multiplied
+#                 "enclave-confidential"
+#   pcie_hotplug_ports  int                                    default 0
+#   cpu_template  None | static name | custom dict             default None
+#   huge_pages    HugePagesConfig                              default NONE
+#   vcpu_count    int                                          default 2
+#   mem_size_mib  int                                          default 256
+
+
+@pytest.fixture(params=ALL_GUEST_KERNELS)
+def guest_kernel(request, record_property):
+    """Logical guest kernel variant.
+
+    Default: parametrized over every supported kernel, so every test that
+    requests this fixture (directly or via `uvm` etc.) runs once per kernel.
+
+    Override with `@pin_guest_kernel(<catalogue or pytest.param>)` (from
+    `framework.artifacts`) to restrict to one kernel or a smaller subset —
+    e.g. for tests of Firecracker functionality that don't depend on the
+    guest kernel, use `@pin_guest_kernel(GUEST_KERNEL_DEFAULT)`.
+    """
+    kernel = request.param
+    if kernel is None:
+        pytest.fail(f"No kernel artifacts found in {ARTIFACT_DIR}")
+    record_property("guest_kernel", kernel.metric_id)
+    return kernel
+
+
+@pytest.fixture
+def rootfs_mode(request):
+    """Rootfs access mode: "ro" (squashfs) or "rw" (ext4). Default: "ro"."""
+    mode = getattr(request, "param", "ro")
+    if mode not in ("ro", "rw"):
+        pytest.fail(f"rootfs_mode must be 'ro' or 'rw'; got {mode!r}")
+    return mode
+
+
+@pytest.fixture
+def rootfs(guest_kernel, rootfs_mode):
+    """Path to a rootfs disk matching `guest_kernel` and `rootfs_mode`.
+
+    Ubuntu for 5.10, AL2023 otherwise (AL2023 does not officially support 5.10).
+    """
+    distro = "ubuntu" if guest_kernel.version.startswith("5.10") else "amazonlinux"
+    suffix = {"ro": "squashfs", "rw": "ext4"}[rootfs_mode]
+    disk_list = disks(f"{distro}*.{suffix}")
+    if not disk_list:
+        pytest.fail(f"No {distro} {suffix} found in {ARTIFACT_DIR}")
+    return disk_list[0]
+
+
+@pytest.fixture
+def uvm(microvm_factory, vm_backend, guest_kernel, rootfs, pci_enabled):
+    """Built microVM (chroot only). Caller drives spawn/basic_config/start.
+
+    The VM is bound to `vm_backend`, so its spawn/basic_config/start verbs drive
+    either the KVM or the Nitro Enclave lifecycle transparently.
+    """
+    return microvm_factory.build(
+        guest_kernel,
+        rootfs,
+        pci=pci_enabled,
+        backend=vm_backend,
+    )
+
+
+@pytest.fixture
+def uvm_configured(
+    uvm, vcpu_count, mem_size_mib, huge_pages, cpu_template, pcie_hotplug_ports
 ):
-    """Return a booted uvm"""
-    uvm = microvm_factory.build(guest_kernel, rootfs, pci=pci_enabled)
+    """Spawned + basic_config + cpu_template applied. Caller adds devices and starts."""
     uvm.spawn()
-    uvm.basic_config(vcpu_count=vcpu_count, mem_size_mib=mem_size_mib)
-    uvm.set_cpu_template(cpu_template)
-    uvm.add_net_iface()
-    uvm.start()
+    uvm.basic_config(
+        vcpu_count=vcpu_count,
+        mem_size_mib=mem_size_mib,
+        huge_pages=huge_pages,
+        cpu_template=cpu_template,
+        pcie_hotplug_ports=pcie_hotplug_ports,
+    )
     return uvm
 
 
-def uvm_restored(
-    microvm_factory, guest_kernel, rootfs, cpu_template, pci_enabled, **kwargs
-):
-    """Return a restored uvm"""
-    uvm = uvm_booted(
-        microvm_factory, guest_kernel, rootfs, cpu_template, pci_enabled, **kwargs
-    )
-    snapshot = uvm.snapshot_full()
-    uvm.kill()
-    uvm2 = microvm_factory.build_from_snapshot(snapshot)
-    uvm2.cpu_template_name = uvm.cpu_template_name
-    return uvm2
+@pytest.fixture
+def uvm_booted(uvm_configured):
+    """Booted microVM with a default net iface. Ready to ssh."""
+    uvm_configured.add_net_iface()
+    uvm_configured.start()
+    return uvm_configured
 
 
-@pytest.fixture(params=[uvm_booted, uvm_restored])
-def uvm_ctor(request):
-    """Fixture to return uvms with different constructors"""
+@pytest.fixture
+def uvm_restored(vm_backend, uvm_booted, microvm_factory):
+    """Booted microVM, snapshotted, restored from the snapshot.
+
+    Enclave `uvm_any` restored variants are deselected at collection. Keep the
+    backend guard for direct `uvm_restored` consumers, which should fail loudly
+    rather than be silently skipped.
+    """
+    vm_backend.require_restore_support()
+    snapshot = uvm_booted.snapshot_full()
+    uvm_booted.kill()
+    restored = microvm_factory.build_from_snapshot(snapshot)
+    restored.cpu_template_name = uvm_booted.cpu_template_name
+    return restored
+
+
+@pytest.fixture(params=tuple(VmLifecycle), ids=lambda lifecycle: lifecycle.value)
+def uvm_lifecycle(request):
+    """Parametrized over the two lifecycle end-states a test may want.
+
+    Tests that depend on it (directly, or transitively via `uvm_any`) run
+    once per state. Use this as the synchronisation point when a test
+    needs to build a secondary VM that matches the same lifecycle as
+    `uvm_any` (e.g. an A/B test against a different firecracker revision).
+    """
     return request.param
 
 
 @pytest.fixture
 def uvm_any(
-    microvm_factory,
-    uvm_ctor,
+    uvm_lifecycle,
+    request,
+    vm_backend,
     guest_kernel,
     rootfs,
-    cpu_template_any,
     pci_enabled,
+    cpu_template,
     vcpu_count,
     mem_size_mib,
+    huge_pages,
+    pcie_hotplug_ports,
 ):
-    """Return booted and restored uvms"""
-    return uvm_ctor(
-        microvm_factory,
-        guest_kernel,
-        rootfs,
-        cpu_template_any,
-        pci_enabled,
-        vcpu_count=vcpu_count,
-        mem_size_mib=mem_size_mib,
-    )
+    """A microVM in either the booted or restored lifecycle state.
 
+    Parametrized over both states via `uvm_lifecycle` — every test that
+    requests `uvm_any` runs twice (booted + restored). Replaces the old
+    `uvm_any` fixture which used function refs in `params=`.
 
-@pytest.fixture
-def uvm_any_booted(
-    microvm_factory,
-    guest_kernel,
-    rootfs,
-    cpu_template_any,
-    pci_enabled,
-    vcpu_count,
-    mem_size_mib,
-):
-    """Return booted uvms"""
-    return uvm_booted(
-        microvm_factory,
-        guest_kernel,
-        rootfs,
-        cpu_template_any,
-        pci_enabled,
-        vcpu_count=vcpu_count,
-        mem_size_mib=mem_size_mib,
-    )
-
-
-@pytest.fixture
-def uvm_any_with_pci(
-    uvm_ctor,
-    microvm_factory,
-    guest_kernel_acpi,
-    rootfs,
-    cpu_template_any,
-    vcpu_count,
-    mem_size_mib,
-):
-    """Return booted uvms with PCI enabled"""
-    return uvm_ctor(
-        microvm_factory,
-        guest_kernel_acpi,
-        rootfs,
-        cpu_template_any,
-        True,
-        vcpu_count=vcpu_count,
-        mem_size_mib=mem_size_mib,
-    )
-
-
-@pytest.fixture
-def uvm_any_without_pci(
-    uvm_ctor,
-    microvm_factory,
-    guest_kernel,
-    rootfs,
-    cpu_template_any,
-    vcpu_count,
-    mem_size_mib,
-):
-    """Return booted uvms with PCI disabled"""
-    return uvm_ctor(
-        microvm_factory,
-        guest_kernel,
-        rootfs,
-        cpu_template_any,
-        False,
-        vcpu_count=vcpu_count,
-        mem_size_mib=mem_size_mib,
-    )
+    Explicitly declares dependencies on every dim fixture used by the
+    underlying `uvm_booted` / `uvm_restored` fixtures so pytest puts them
+    all in the test's fixture closure (otherwise indirect parametrize on
+    those names would error with "function uses no fixture").
+    """
+    # pylint: disable=unused-argument
+    return request.getfixturevalue(f"uvm_{uvm_lifecycle.value}")

@@ -8,12 +8,26 @@ import time
 
 import pytest
 
-from framework.microvm import HugePagesConfig
+from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel, pin_pci
 from framework.utils import (
     get_stable_rss_mem,
-    supports_hugetlbfs_discard,
+    start_fast_page_fault_helper,
     track_cpu_utilization,
+    wait_for_balloon_actual,
+    wait_for_fast_page_fault_helper_output,
 )
+from framework.utils_hugepages import HugePagesConfig, supports_hugetlbfs_discard
+from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
+
+# Every test in this module exercises all huge_pages variants.
+pytestmark = [
+    pytest.mark.parametrize(
+        "huge_pages",
+        HugePagesConfig,
+        indirect=True,
+    ),
+    pin_vm_backend(VM_BACKEND_KVM),
+]
 
 NS_IN_MSEC = 1_000_000
 
@@ -31,17 +45,15 @@ def get_page_fault_duration(vm):
     """
     Waits for the performance data to be available and will read the duration
     """
-    _, duration, _ = vm.ssh.check_output(
-        "while [ ! -f /tmp/fast_page_fault_helper.out ]; do sleep 1; done; cat /tmp/fast_page_fault_helper.out"
-    )
-    return duration
+    return wait_for_fast_page_fault_helper_output(vm.ssh)
 
 
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
 @pytest.mark.parametrize("method", ["reporting", "hinting"])
 @pytest.mark.nonci
 def test_hinting_reporting_cpu(
     microvm_factory,
-    guest_kernel_default,
+    guest_kernel,
     rootfs,
     method,
     metrics,
@@ -51,7 +63,7 @@ def test_hinting_reporting_cpu(
     Measure the CPU usage when running free page reporting and hinting
     """
     test_microvm = microvm_factory.build(
-        guest_kernel_default,
+        guest_kernel,
         rootfs,
         pci=True,
         monitor_memory=False,
@@ -83,13 +95,8 @@ def test_hinting_reporting_cpu(
         }
     )
 
-    test_microvm.ssh.check_output(
-        "nohup /usr/local/bin/fast_page_fault_helper >/dev/null 2>&1 </dev/null &"
-    )
-
-    # Give helper time to initialize
-    time.sleep(5)
-    _, pid, _ = test_microvm.ssh.check_output("pidof fast_page_fault_helper")
+    # Blocks until the helper has touched its memory and is waiting in sigwait.
+    pid = start_fast_page_fault_helper(test_microvm.ssh)
     test_microvm.ssh.check_output(f"kill -s {signal.SIGUSR1} {pid}")
 
     cpu_util = None
@@ -97,9 +104,7 @@ def test_hinting_reporting_cpu(
     if free_page_reporting:
         cpu_util = track_cpu_utilization(test_microvm.firecracker_pid, 5, 0)
     else:
-        test_microvm.ssh.check_output(
-            "while [ ! -f /tmp/fast_page_fault_helper.out ]; do sleep 1; done;"
-        )
+        wait_for_fast_page_fault_helper_output(test_microvm.ssh)
 
         with concurrent.futures.ThreadPoolExecutor() as executor:
             cpu_load_future = executor.submit(
@@ -116,11 +121,12 @@ def test_hinting_reporting_cpu(
             metrics.put_metric(f"cpu_utilization_{thread_name}", value, "Percent")
 
 
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
 @pytest.mark.parametrize("sleep_duration", [0, 1, 5])
 @pytest.mark.nonci
 def test_hinting_fault_latency(
     microvm_factory,
-    guest_kernel_default,
+    guest_kernel,
     rootfs,
     metrics,
     sleep_duration,
@@ -135,7 +141,7 @@ def test_hinting_fault_latency(
     """
     runs = 5
     test_microvm = microvm_factory.build(
-        guest_kernel_default,
+        guest_kernel,
         rootfs,
         pci=True,
         monitor_memory=False,
@@ -172,32 +178,42 @@ def test_hinting_fault_latency(
 
 
 # pylint: disable=C0103
+@pytest.mark.parametrize("backing", ["anonymous", "memfd"])
 @pytest.mark.parametrize("method", ["traditional", "hinting", "reporting"])
-def test_size_reduction(uvm_plain_any, method, huge_pages):
+# The transport does not affect the reduction.
+@pin_pci(True)
+def test_size_reduction(uvm, rootfs, method, backing, huge_pages):
     """
     Verify that ballooning reduces RSS usage on a newly booted guest.
     """
     traditional_balloon = method == "traditional"
     free_page_reporting = method == "reporting"
     free_page_hinting = method == "hinting"
+    memfd_backing = backing == "memfd"
 
     if huge_pages != HugePagesConfig.NONE:
-        if not supports_hugetlbfs_discard():
+        if not memfd_backing and not supports_hugetlbfs_discard():
             pytest.skip("Host does not support hugetlb discard")
 
         if traditional_balloon:
             pytest.skip("Traditional balloon device won't reduce RSS")
 
-    test_microvm = uvm_plain_any
+    test_microvm = uvm
     test_microvm.spawn()
-    test_microvm.basic_config(huge_pages=huge_pages)
+    test_microvm.basic_config(huge_pages=huge_pages, add_root_device=not memfd_backing)
+    if memfd_backing:
+        # Guest memory is only backed by a memfd when a vhost-user device is attached.
+        test_microvm.add_vhost_user_drive(
+            "rootfs", rootfs, is_root_device=True, is_read_only=True
+        )
     test_microvm.add_net_iface()
 
     # Add a memory balloon.
     test_microvm.api.balloon.put(
         amount_mib=0,
         deflate_on_oom=True,
-        stats_polling_interval_s=0,
+        # wait_for_balloon_actual reads the balloon size from its statistics.
+        stats_polling_interval_s=1 if traditional_balloon else 0,
         free_page_reporting=free_page_reporting,
         free_page_hinting=free_page_hinting,
     )
@@ -207,15 +223,11 @@ def test_size_reduction(uvm_plain_any, method, huge_pages):
 
     get_stable_rss_mem(test_microvm)
 
-    test_microvm.ssh.check_output(
-        "nohup /usr/local/bin/fast_page_fault_helper >/dev/null 2>&1 </dev/null &"
-    )
-
-    time.sleep(1)
+    # Blocks until the helper has touched its 128 MiB and is waiting in sigwait.
+    pid = start_fast_page_fault_helper(test_microvm.ssh)
 
     first_reading = get_stable_rss_mem(test_microvm)
 
-    _, pid, _ = test_microvm.ssh.check_output("pidof fast_page_fault_helper")
     # Kill the application which will free the held memory
     test_microvm.ssh.check_output(f"kill -s {signal.SIGUSR1} {pid}")
 
@@ -225,15 +237,16 @@ def test_size_reduction(uvm_plain_any, method, huge_pages):
     test_microvm.ssh.run("sync; echo 3 > /proc/sys/vm/drop_caches")
     time.sleep(2)
 
-    # We take the initial reading of the RSS, then calculate the amount
-    # we need to inflate the balloon with by subtracting it from the
-    # VM size and adding an offset of 10 MiB in order to make sure we
-    # get a lower reading than the initial one.
-    inflate_size = 256 - int(first_reading / 1024) + 10
+    # The balloon may first take guest memory that was never touched, which
+    # frees nothing on the host. Inflate past all of it plus 20 MiB, twice the
+    # reduction required below, leaving room for Firecracker's own memory in the
+    # reading and for memory the guest touches in the meantime.
+    inflate_size = 256 - int(first_reading / 1024) + 20
 
     if traditional_balloon:
         # Now inflate the balloon
         test_microvm.api.balloon.patch(amount_mib=inflate_size)
+        wait_for_balloon_actual(test_microvm, inflate_size)
     elif free_page_hinting:
         test_microvm.api.balloon_hinting_start.patch()
 
@@ -246,5 +259,9 @@ def test_size_reduction(uvm_plain_any, method, huge_pages):
     # Check memory usage again.
     second_reading = get_stable_rss_mem(test_microvm)
 
-    # There should be a reduction of at least 10MB.
-    assert first_reading - second_reading >= 10000
+    # There should be a reduction of at least 10 MiB.
+    reduction = first_reading - second_reading
+    assert reduction >= 10 * 1024, (
+        f"resident memory fell by {reduction} KiB "
+        f"({first_reading} -> {second_reading}), expected at least 10 MiB"
+    )

@@ -6,16 +6,13 @@
 use std::fmt::Debug;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::mem::forget;
 use std::os::unix::io::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use semver::Version;
+use crate::utils::Version;
 use serde::{Deserialize, Serialize};
 use userfaultfd::{FeatureFlags, Uffd, UffdBuilder};
-use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 
 #[cfg(target_arch = "aarch64")]
 use crate::arch::aarch64::vcpu::get_manufacturer_id_from_host;
@@ -25,8 +22,14 @@ use crate::cpu_config::templates::StaticCpuTemplate;
 use crate::cpu_config::x86_64::cpuid::CpuidTrait;
 #[cfg(target_arch = "x86_64")]
 use crate::cpu_config::x86_64::cpuid::common::get_vendor_id_from_host;
+use crate::device_manager::persist::{DeviceStates, VirtioDeviceState};
 use crate::device_manager::{DevicePersistError, DevicesState};
+// Re-exported so external crates inspecting a `MicrovmState` snapshot can match on the
+// serialised virtio transport variant.
+pub use crate::device_manager::VirtioDevicesState;
+use crate::devices::virtio::block::persist::BlockState;
 use crate::logger::{info, warn};
+use crate::mem_backend::{Handshake, HandshakeError};
 use crate::resources::VmResources;
 use crate::seccomp::BpfThreadMap;
 use crate::snapshot::Snapshot;
@@ -34,10 +37,11 @@ use crate::utils::u64_to_usize;
 use crate::vmm_config::boot_source::BootSourceConfig;
 use crate::vmm_config::instance_info::InstanceInfo;
 use crate::vmm_config::machine_config::{HugePageConfig, MachineConfigError, MachineConfigUpdate};
+use crate::vmm_config::memory_hotplug::MemoryHotplugConfigError;
 use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams, MemBackendType};
 use crate::vstate::kvm::KvmState;
 use crate::vstate::memory::{
-    self, GuestMemoryState, GuestRegionMmap, GuestRegionType, MemoryError,
+    self, GuestMemoryState, GuestRegionMmap, GuestRegionType, MemfdBacking, MemoryError,
 };
 use crate::vstate::vcpu::{VcpuSendEventError, VcpuState};
 use crate::vstate::vm::{VmError, VmState};
@@ -56,6 +60,8 @@ pub struct VmInfo {
     pub boot_source: BootSourceConfig,
     /// Huge page configuration
     pub huge_pages: HugePageConfig,
+    /// Number of PCIe hot-plug ports
+    pub pcie_hotplug_ports: u8,
 }
 
 impl From<&VmResources> for VmInfo {
@@ -66,6 +72,7 @@ impl From<&VmResources> for VmInfo {
             cpu_template: StaticCpuTemplate::from(&value.machine_config.cpu_template),
             boot_source: value.boot_source.config.clone(),
             huge_pages: value.machine_config.huge_pages,
+            pcie_hotplug_ports: value.machine_config.pcie_hotplug_ports,
         }
     }
 }
@@ -79,6 +86,7 @@ impl From<&Vmm> for VmInfo {
             cpu_template: StaticCpuTemplate::from(&machine_config.cpu_template),
             boot_source: value.boot_source_config.clone(),
             huge_pages: machine_config.huge_pages,
+            pcie_hotplug_ports: machine_config.pcie_hotplug_ports,
         }
     }
 }
@@ -96,32 +104,6 @@ pub struct MicrovmState {
     pub vcpu_states: Vec<VcpuState>,
     /// Device states.
     pub device_states: DevicesState,
-}
-
-/// This describes the mapping between Firecracker base virtual address and
-/// offset in the buffer or file backend for a guest memory region. It is used
-/// to tell an external process/thread where to populate the guest memory data
-/// for this range.
-///
-/// E.g. Guest memory contents for a region of `size` bytes can be found in the
-/// backend at `offset` bytes from the beginning, and should be copied/populated
-/// into `base_host_address`.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct GuestRegionUffdMapping {
-    /// Base host virtual address where the guest memory contents for this
-    /// region should be copied/populated.
-    pub base_host_virt_addr: u64,
-    /// Region size.
-    pub size: usize,
-    /// Offset in the backend file/buffer where the region contents are.
-    pub offset: u64,
-    /// The configured page size for this memory region.
-    pub page_size: usize,
-    /// The configured page size **in bytes** for this memory region. The name is
-    /// wrong but cannot be changed due to being API, so this field is deprecated,
-    /// to be removed in 2.0.
-    #[deprecated]
-    pub page_size_kib: usize,
 }
 
 /// Errors related to saving and restoring Microvm state.
@@ -160,7 +142,7 @@ pub enum CreateSnapshotError {
 }
 
 /// Snapshot version
-pub const SNAPSHOT_VERSION: Version = Version::new(10, 0, 0);
+pub const SNAPSHOT_VERSION: Version = Version::new(13, 0, 0);
 
 /// Creates a Microvm snapshot.
 pub fn create_snapshot(
@@ -168,24 +150,35 @@ pub fn create_snapshot(
     vm_info: &VmInfo,
     params: &CreateSnapshotParams,
 ) -> Result<(), CreateSnapshotError> {
+    vmm.can_snapshot(params.snapshot_type)
+        .map_err(CreateSnapshotError::MicrovmState)?;
+
     let microvm_state = vmm
         .save_state(vm_info)
         .map_err(CreateSnapshotError::MicrovmState)?;
 
-    snapshot_state_to_file(&microvm_state, &params.snapshot_path)?;
+    snapshot_state_to_file(
+        &microvm_state,
+        &params.snapshot_path,
+        params.sync_snapshot_files,
+    )?;
 
     let kvm_vm = vmm.vm.as_kvm().ok_or_else(|| {
         CreateSnapshotError::MicrovmState(MicrovmStateError::NotAllowed(
             "snapshot requires KVM".into(),
         ))
     })?;
-    kvm_vm.snapshot_memory_to_file(&params.mem_file_path, params.snapshot_type)?;
+    // Devices record which queue pages they wrote, but only report them to the dirty bitmap
+    // when asked, to keep the data path free of contention on the bitmap.
+    vmm.device_manager.commit_dirty();
 
-    // We need to mark queues as dirty again for all activated devices. The reason we
-    // do it here is that we don't mark pages as dirty during runtime
-    // for queue objects.
-    vmm.device_manager
-        .mark_virtio_queue_memory_dirty(kvm_vm.guest_memory());
+    kvm_vm.snapshot_memory_to_path(
+        &params.mem_file_path,
+        params.snapshot_type,
+        params.sync_snapshot_files,
+    )?;
+    // The memory file now holds all of the guest memory, so Diff snapshots can build on it
+    vmm.can_create_diff_snapshots = true;
 
     Ok(())
 }
@@ -193,6 +186,7 @@ pub fn create_snapshot(
 fn snapshot_state_to_file(
     microvm_state: &MicrovmState,
     snapshot_path: &Path,
+    sync_snapshot_files: bool,
 ) -> Result<(), CreateSnapshotError> {
     use self::CreateSnapshotError::*;
     let mut snapshot_file = OpenOptions::new()
@@ -207,9 +201,12 @@ fn snapshot_state_to_file(
     snapshot_file
         .flush()
         .map_err(|err| SnapshotBackingFile("flush", err))?;
-    snapshot_file
-        .sync_all()
-        .map_err(|err| SnapshotBackingFile("sync_all", err))
+    if sync_snapshot_files {
+        snapshot_file
+            .sync_all()
+            .map_err(|err| SnapshotBackingFile("sync_all", err))?;
+    }
+    Ok(())
 }
 
 /// Validates that snapshot CPU vendor matches the host CPU vendor.
@@ -292,6 +289,22 @@ pub enum SnapShotStateSanityCheckError {
     DramMemoryTooManySlots,
     /// DRAM memory is unplugged.
     DramMemoryUnplugged,
+    /// Hotpluggable memory needs exactly one region and a memory hotplug device.
+    HotpluggableMemoryMismatch,
+    /// Memory hotplug device size of {0} bytes is not a whole number of MiB that fits in 32 bits.
+    MemoryHotplugSizeNotMib(u64),
+    /// Memory hotplug config error: {0}
+    MemoryHotplugConfig(#[from] MemoryHotplugConfigError),
+    /// Memory hotplug device {0} is not a multiple of its block size.
+    MemoryHotplugDeviceUnaligned(&'static str),
+    /// Memory hotplug device {0} is larger than its region.
+    MemoryHotplugDeviceTooLarge(&'static str),
+    /// Memory hotplug device does not have one plugged bit per block.
+    MemoryHotplugBlockCountMismatch,
+    /// Hotpluggable memory region does not match the device's address, size or slot count.
+    MemoryHotplugRegionMismatch,
+    /// Hotpluggable memory slot {0} plug state does not match its blocks.
+    MemoryHotplugSlotMismatch(usize),
 }
 
 /// Performs sanity checks against the state file and returns specific errors.
@@ -299,7 +312,8 @@ pub fn snapshot_state_sanity_check(
     microvm_state: &MicrovmState,
 ) -> Result<(), SnapShotStateSanityCheckError> {
     // Check that the snapshot contains at least 1 mem region, that at least one is Dram,
-    // and that Dram region contains a single plugged slot.
+    // that Dram region contains a single plugged slot, and that a hotpluggable region matches
+    // the memory hotplug device.
     // Upper bound check will be done when creating guest memory by comparing against
     // KVM max supported value kvm_context.max_memslots().
     let regions = &microvm_state.vm_state.memory.regions;
@@ -326,6 +340,26 @@ pub fn snapshot_state_sanity_check(
         if !dram_region.plugged[0] {
             return Err(SnapShotStateSanityCheckError::DramMemoryUnplugged);
         }
+    }
+
+    let memory_device = match &microvm_state.device_states.virtio_state {
+        VirtioDevicesState::Mmio(mmio_state) => mmio_state
+            .memory_device
+            .as_ref()
+            .map(|device| &device.device_state),
+        VirtioDevicesState::Pci(pci_state) => pci_state
+            .virtio_devices
+            .memory_device
+            .as_ref()
+            .map(|device| &device.device_state),
+    };
+    let mut hotpluggable = regions
+        .iter()
+        .filter(|r| r.region_type == GuestRegionType::Hotpluggable);
+    match (hotpluggable.next(), hotpluggable.next(), memory_device) {
+        (None, _, None) => {}
+        (Some(region), None, Some(device)) => device.validate_layout(region)?,
+        _ => return Err(SnapShotStateSanityCheckError::HotpluggableMemoryMismatch),
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -356,6 +390,8 @@ pub enum RestoreFromSnapshotGuestMemoryError {
     File(#[from] GuestMemoryFromFileError),
     /// Error creating guest memory from uffd: {0}
     Uffd(#[from] GuestMemoryFromUffdError),
+    /// Error creating guest memory from a shared memfd: {0}
+    SharedMemfd(GuestMemoryFromUffdError),
 }
 
 /// Loads a Microvm snapshot producing a 'paused' Microvm.
@@ -367,49 +403,9 @@ pub fn restore_from_snapshot(
     vm_resources: &mut VmResources,
 ) -> Result<Arc<Mutex<Vmm>>, RestoreFromSnapshotError> {
     let mut microvm_state = snapshot_state_from_file(&params.snapshot_path)?;
-    for entry in &params.network_overrides {
-        microvm_state
-            .device_states
-            .mmio_state
-            .net_devices
-            .iter_mut()
-            .map(|device| &mut device.device_state)
-            .chain(
-                microvm_state
-                    .device_states
-                    .pci_state
-                    .net_devices
-                    .iter_mut()
-                    .map(|device| &mut device.device_state),
-            )
-            .find(|x| x.id == entry.iface_id)
-            .map(|device_state| device_state.tap_if_name.clone_from(&entry.host_dev_name))
-            .ok_or(SnapshotStateFromFileError::UnknownNetworkDevice)?;
-    }
-
-    if let Some(vsock_override) = &params.vsock_override {
-        // There should only ever be at most one vsock device, therefore this
-        // should correctly find it and modify the path if such a device exists.
-        let device_state = microvm_state
-            .device_states
-            .mmio_state
-            .vsock_device
-            .as_mut()
-            .map(|device| &mut device.device_state)
-            .or_else(|| {
-                microvm_state
-                    .device_states
-                    .pci_state
-                    .vsock_device
-                    .as_mut()
-                    .map(|device| &mut device.device_state)
-            })
-            .ok_or(SnapshotStateFromFileError::UnknownVsockDevice)?;
-
-        device_state
-            .backend
-            .uds_path
-            .clone_from(&vsock_override.uds_path);
+    match &mut microvm_state.device_states.virtio_state {
+        VirtioDevicesState::Mmio(devices) => apply_device_overrides(devices, params)?,
+        VirtioDevicesState::Pci(pci) => apply_device_overrides(&mut pci.virtio_devices, params)?,
     }
 
     let track_dirty_pages = params.track_dirty_pages;
@@ -421,6 +417,22 @@ pub fn restore_from_snapshot(
         .map_err(|_| MachineConfigError::InvalidVcpuCount)
         .map_err(BuildMicrovmFromSnapshotError::VmUpdateConfig)?;
 
+    // Due to questionable past API design decisions whether the restored VM
+    // uses PCI is decided by the snapshot and not by the --enable-pci flag of
+    // the process doing the restore. Set the option based on the snapshot
+    // state.
+    let pci_enabled = matches!(
+        microvm_state.device_states.virtio_state,
+        VirtioDevicesState::Pci(_)
+    );
+    if pci_enabled != vm_resources.pci_enabled {
+        warn!(
+            "The snapshot's PCI configuration does not match --enable-pci; \
+             following the snapshot configuration."
+        );
+    }
+    vm_resources.pci_enabled = pci_enabled;
+
     vm_resources
         .update_machine_config(&MachineConfigUpdate {
             vcpu_count: Some(vcpu_count),
@@ -428,11 +440,17 @@ pub fn restore_from_snapshot(
             smt: Some(microvm_state.vm_info.smt),
             cpu_template: Some(microvm_state.vm_info.cpu_template),
             track_dirty_pages: Some(track_dirty_pages),
-            huge_pages: Some(microvm_state.vm_info.huge_pages),
+            huge_pages: Some(params.huge_pages.resolve(microvm_state.vm_info.huge_pages)),
+            pcie_hotplug_ports: Some(microvm_state.vm_info.pcie_hotplug_ports),
+            mem_backend: Some(None),
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
         })
         .map_err(BuildMicrovmFromSnapshotError::VmUpdateConfig)?;
+    // Report the backend this restore uses in the machine configuration, whatever its type.
+    // It is set here and not through the update above, which only accepts what
+    // `PUT /machine-config` does: a `SharedMemfd` backend to share memory with at boot.
+    vm_resources.machine_config.mem_backend = Some(params.mem_backend.clone());
 
     // Some sanity checks before building the microvm.
     snapshot_state_sanity_check(&microvm_state)?;
@@ -449,8 +467,13 @@ pub fn restore_from_snapshot(
                 .into());
             }
             (
-                guest_memory_from_file(mem_backend_path, mem_state, track_dirty_pages)
-                    .map_err(RestoreFromSnapshotGuestMemoryError::File)?,
+                guest_memory_from_file(
+                    mem_backend_path,
+                    mem_state,
+                    track_dirty_pages,
+                    vm_resources.machine_config.huge_pages,
+                )
+                .map_err(RestoreFromSnapshotGuestMemoryError::File)?,
                 None,
             )
         }
@@ -461,6 +484,13 @@ pub fn restore_from_snapshot(
             vm_resources.machine_config.huge_pages,
         )
         .map_err(RestoreFromSnapshotGuestMemoryError::Uffd)?,
+        MemBackendType::SharedMemfd => guest_memory_from_shared_memfd(
+            mem_backend_path,
+            mem_state,
+            track_dirty_pages,
+            vm_resources.machine_config.huge_pages,
+        )
+        .map_err(RestoreFromSnapshotGuestMemoryError::SharedMemfd)?,
     };
     builder::build_microvm_from_snapshot(
         instance_info,
@@ -475,6 +505,58 @@ pub fn restore_from_snapshot(
     .map_err(RestoreFromSnapshotError::Build)
 }
 
+/// Points the saved state of each device named in `params` at its new host resource, so that the
+/// snapshot can be restored where that resource is at a different location.
+fn apply_device_overrides<Tr>(
+    devices: &mut DeviceStates<Tr>,
+    params: &LoadSnapshotParams,
+) -> Result<(), SnapshotStateFromFileError> {
+    for entry in &params.network_overrides {
+        device_state_mut(&mut devices.net_devices, &entry.iface_id)
+            .ok_or(SnapshotStateFromFileError::UnknownNetworkDevice)?
+            .tap_if_name
+            .clone_from(&entry.host_dev_name);
+    }
+    if let Some(entry) = &params.vsock_override {
+        devices
+            .vsock_device
+            .as_mut()
+            .ok_or(SnapshotStateFromFileError::UnknownVsockDevice)?
+            .device_state
+            .backend
+            .uds_path
+            .clone_from(&entry.uds_path);
+    }
+    for entry in &params.drive_overrides {
+        match device_state_mut(&mut devices.block_devices, &entry.drive_id)
+            .ok_or(SnapshotStateFromFileError::UnknownBlockDevice)?
+        {
+            BlockState::Virtio(state) => state.disk_path.clone_from(&entry.path_on_host),
+            // vhost-user-block devices cannot be snapshotted; only a crafted snapshot gets here.
+            BlockState::VhostUser(_) => return Err(SnapshotStateFromFileError::VhostUserDrive),
+        }
+    }
+    for entry in &params.pmem_overrides {
+        device_state_mut(&mut devices.pmem_devices, &entry.id)
+            .ok_or(SnapshotStateFromFileError::UnknownPmemDevice)?
+            .config
+            .path_on_host
+            .clone_from(&entry.path_on_host);
+    }
+    Ok(())
+}
+
+/// Returns the saved state of the device with ID `device_id`.
+fn device_state_mut<'a, T, Tr>(
+    devices: &'a mut [VirtioDeviceState<T, Tr>],
+    device_id: &str,
+) -> Option<&'a mut T> {
+    devices
+        .iter_mut()
+        .find(|dev| dev.device_id == device_id)
+        .map(|dev| &mut dev.device_state)
+}
+
 /// Error type for [`snapshot_state_from_file`]
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum SnapshotStateFromFileError {
@@ -486,6 +568,12 @@ pub enum SnapshotStateFromFileError {
     UnknownNetworkDevice,
     /// Unknown Vsock Device.
     UnknownVsockDevice,
+    /// Unknown Block Device.
+    UnknownBlockDevice,
+    /// Cannot override the backing file of a vhost-user block device.
+    VhostUserDrive,
+    /// Unknown Pmem Device.
+    UnknownPmemDevice,
 }
 
 fn snapshot_state_from_file(
@@ -504,7 +592,7 @@ pub enum GuestMemoryFromFileError {
     File(#[from] std::io::Error),
     /// Failed to restore guest memory: {0}
     Restore(#[from] MemoryError),
-    /// Cannot restore hugetlbfs backed snapshot by mapping the memory file. Please use uffd.
+    /// Cannot restore hugetlbfs backed snapshot by mapping the memory file. Please use the `Uffd` or `SharedMemfd` backend.
     HugetlbfsSnapshot,
 }
 
@@ -512,13 +600,20 @@ fn guest_memory_from_file(
     mem_file_path: &Path,
     mem_state: &GuestMemoryState,
     track_dirty_pages: bool,
+    huge_pages: HugePageConfig,
 ) -> Result<Vec<GuestRegionMmap>, GuestMemoryFromFileError> {
     let mem_file = File::open(mem_file_path)?;
-    let guest_mem = memory::snapshot_file(mem_file, mem_state.regions(), track_dirty_pages)?;
+    let guest_mem = memory::snapshot_file(
+        mem_file,
+        &mem_state.regions(),
+        track_dirty_pages,
+        huge_pages,
+    )?;
     Ok(guest_mem)
 }
 
-/// Error type for [`guest_memory_from_uffd`]
+/// Error type for [`guest_memory_from_uffd`], [`guest_memory_from_shared_memfd`] and
+/// [`register_uffd`]
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum GuestMemoryFromUffdError {
     /// Failed to restore guest memory: {0}
@@ -527,21 +622,48 @@ pub enum GuestMemoryFromUffdError {
     Create(userfaultfd::Error),
     /// Failed to register memory address range with the userfaultfd object: {0}
     Register(userfaultfd::Error),
-    /// Failed to connect to UDS Unix stream: {0}
-    Connect(#[from] std::io::Error),
-    /// Failed to sends file descriptor: {0}
-    Send(#[from] vmm_sys_util::errno::Error),
+    /// {0}
+    Handshake(#[from] HandshakeError),
 }
 
+/// Creates anonymous guest memory for a restore served by a page fault handler. The handler at
+/// `mem_uds_path` receives the userfaultfd.
 fn guest_memory_from_uffd(
     mem_uds_path: &Path,
     mem_state: &GuestMemoryState,
     track_dirty_pages: bool,
     huge_pages: HugePageConfig,
 ) -> Result<(Vec<GuestRegionMmap>, Option<Uffd>), GuestMemoryFromUffdError> {
-    let (guest_memory, backend_mappings) =
-        create_guest_memory(mem_state, track_dirty_pages, huge_pages)?;
+    let guest_memory = memory::anonymous(&mem_state.regions(), track_dirty_pages, huge_pages)?;
+    let uffd = register_uffd(&guest_memory)?;
+    Handshake::new(guest_memory.iter(), huge_pages).send(mem_uds_path, &[uffd.as_raw_fd()])?;
+    Ok((guest_memory, Some(uffd)))
+}
 
+/// Like [`guest_memory_from_uffd`], with guest memory in a memfd that the handshake carries
+/// after the uffd.
+fn guest_memory_from_shared_memfd(
+    mem_uds_path: &Path,
+    mem_state: &GuestMemoryState,
+    track_dirty_pages: bool,
+    huge_pages: HugePageConfig,
+) -> Result<(Vec<GuestRegionMmap>, Option<Uffd>), GuestMemoryFromUffdError> {
+    let regions = mem_state.regions();
+    let total_size = regions
+        .iter()
+        .try_fold(0u64, |acc, &(_, size)| acc.checked_add(size as u64))
+        .ok_or(MemoryError::OffsetTooLarge)?;
+    let mut backing = MemfdBacking::new(total_size, huge_pages)?;
+    let guest_memory = backing.allocate(&regions, track_dirty_pages, huge_pages)?;
+    let uffd = register_uffd(&guest_memory)?;
+    // The uffd comes first and the memfd last; this order is part of the API.
+    Handshake::new(guest_memory.iter(), huge_pages)
+        .send(mem_uds_path, &[uffd.as_raw_fd(), backing.file.as_raw_fd()])?;
+    Ok((guest_memory, Some(uffd)))
+}
+
+/// Creates a userfaultfd and registers every region of `guest_memory` with it.
+fn register_uffd(guest_memory: &[GuestRegionMmap]) -> Result<Uffd, GuestMemoryFromUffdError> {
     let mut uffd_builder = UffdBuilder::new();
 
     // We only make use of this if balloon devices are present, but we can enable it unconditionally
@@ -557,96 +679,20 @@ fn guest_memory_from_uffd(
         .create()
         .map_err(GuestMemoryFromUffdError::Create)?;
 
-    for mem_region in guest_memory.iter() {
+    for mem_region in guest_memory {
         uffd.register(mem_region.as_ptr().cast(), mem_region.size() as _)
             .map_err(GuestMemoryFromUffdError::Register)?;
     }
-
-    send_uffd_handshake(mem_uds_path, &backend_mappings, &uffd)?;
-
-    Ok((guest_memory, Some(uffd)))
-}
-
-fn create_guest_memory(
-    mem_state: &GuestMemoryState,
-    track_dirty_pages: bool,
-    huge_pages: HugePageConfig,
-) -> Result<(Vec<GuestRegionMmap>, Vec<GuestRegionUffdMapping>), GuestMemoryFromUffdError> {
-    let guest_memory = memory::anonymous(mem_state.regions(), track_dirty_pages, huge_pages)?;
-    let mut backend_mappings = Vec::with_capacity(guest_memory.len());
-    let mut offset = 0;
-    for mem_region in guest_memory.iter() {
-        #[allow(deprecated)]
-        backend_mappings.push(GuestRegionUffdMapping {
-            base_host_virt_addr: mem_region.as_ptr() as u64,
-            size: mem_region.size(),
-            offset,
-            page_size: huge_pages.page_size(),
-            page_size_kib: huge_pages.page_size(),
-        });
-        offset += mem_region.size() as u64;
-    }
-
-    Ok((guest_memory, backend_mappings))
-}
-
-fn send_uffd_handshake(
-    mem_uds_path: &Path,
-    backend_mappings: &[GuestRegionUffdMapping],
-    uffd: &impl AsRawFd,
-) -> Result<(), GuestMemoryFromUffdError> {
-    // This is safe to unwrap() because we control the contents of the vector
-    // (i.e GuestRegionUffdMapping entries).
-    let backend_mappings = serde_json::to_string(backend_mappings).unwrap();
-
-    let socket = UnixStream::connect(mem_uds_path)?;
-    socket.send_with_fd(
-        backend_mappings.as_bytes(),
-        // In the happy case we can close the fd since the other process has it open and is
-        // using it to serve us pages.
-        //
-        // The problem is that if other process crashes/exits, firecracker guest memory
-        // will simply revert to anon-mem behavior which would lead to silent errors and
-        // undefined behavior.
-        //
-        // To tackle this scenario, the page fault handler can notify Firecracker of any
-        // crashes/exits. There is no need for Firecracker to explicitly send its process ID.
-        // The external process can obtain Firecracker's PID by calling `getsockopt` with
-        // `libc::SO_PEERCRED` option like so:
-        //
-        // let mut val = libc::ucred { pid: 0, gid: 0, uid: 0 };
-        // let mut ucred_size: u32 = mem::size_of::<libc::ucred>() as u32;
-        // libc::getsockopt(
-        //      socket.as_raw_fd(),
-        //      libc::SOL_SOCKET,
-        //      libc::SO_PEERCRED,
-        //      &mut val as *mut _ as *mut _,
-        //      &mut ucred_size as *mut libc::socklen_t,
-        // );
-        //
-        // Per this linux man page: https://man7.org/linux/man-pages/man7/unix.7.html,
-        // `SO_PEERCRED` returns the credentials (PID, UID and GID) of the peer process
-        // connected to this socket. The returned credentials are those that were in effect
-        // at the time of the `connect` call.
-        //
-        // Moreover, Firecracker holds a copy of the UFFD fd as well, so that even if the
-        // page fault handler process does not tear down Firecracker when necessary, the
-        // uffd will still be alive but with no one to serve faults, leading to guest freeze.
-        uffd.as_raw_fd(),
-    )?;
-
-    // We prevent Rust from closing the socket file descriptor to avoid a potential race condition
-    // between the mappings message and the connection shutdown. If the latter arrives at the UFFD
-    // handler first, the handler never sees the mappings.
-    forget(socket);
-
-    Ok(())
+    Ok(uffd)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::FileExt;
     use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
 
+    use vm_memory::{Bytes, MemoryRegionAddress};
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
@@ -656,21 +702,30 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     use crate::builder::tests::insert_vmgenid_device;
     use crate::builder::tests::{
-        CustomBlockConfig, default_kernel_cmdline, default_vmm, insert_balloon_device,
-        insert_block_devices, insert_net_device, insert_vsock_device,
+        CustomBlockConfig, default_kernel_cmdline, default_vmm, default_vmm_with_pci,
+        insert_balloon_device, insert_block_devices, insert_net_device, insert_pmem_devices,
+        insert_virtio_mem_device, insert_vsock_device,
     };
     #[cfg(target_arch = "aarch64")]
     use crate::construct_kvm_mpidrs;
     use crate::devices::virtio::block::CacheType;
+    use crate::devices::virtio::mem::device::test_utils::default_hotpluggable_region;
+    use crate::mem_backend::receive_handshake;
     use crate::snapshot::Persist;
     use crate::vmm_config::balloon::BalloonDeviceConfig;
+    use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
     use crate::vmm_config::net::NetworkInterfaceConfig;
+    use crate::vmm_config::pmem::PmemConfig;
+    use crate::vmm_config::snapshot::SnapshotType;
+    use crate::vmm_config::snapshot::{
+        DriveOverride, MemBackendConfig, NetworkOverride, PmemOverride, SnapshotLoadHugePageConfig,
+        VsockOverride,
+    };
     use crate::vmm_config::vsock::tests::default_config;
     use crate::vstate::memory::{GuestMemoryRegionState, GuestRegionType};
 
-    fn default_vmm_with_devices() -> Vmm {
+    fn vmm_with_devices(mut vmm: Vmm) -> Vmm {
         let mut event_manager = EventManager::new().expect("Cannot create EventManager");
-        let mut vmm = default_vmm();
         let mut cmdline = default_kernel_cmdline();
 
         // Add a balloon device.
@@ -702,6 +757,7 @@ mod tests {
             mtu: None,
             rx_rate_limiter: None,
             tx_rate_limiter: None,
+            dmb_size_mib: None,
         };
         insert_net_device(
             &mut vmm,
@@ -717,6 +773,22 @@ mod tests {
 
         insert_vsock_device(&mut vmm, &mut cmdline, &mut event_manager, vsock_config);
 
+        // Add pmem device. Its saved state only records the backing file path, so the file
+        // does not need to outlive this function.
+        let pmem_config = PmemConfig {
+            id: String::from("pmem"),
+            path_on_host: String::new(),
+            root_device: false,
+            read_only: false,
+            rate_limiter: None,
+        };
+        insert_pmem_devices(
+            &mut vmm,
+            &mut cmdline,
+            &mut event_manager,
+            vec![pmem_config],
+        );
+
         #[cfg(target_arch = "x86_64")]
         insert_vmgenid_device(&mut vmm);
         #[cfg(target_arch = "x86_64")]
@@ -727,15 +799,18 @@ mod tests {
 
     #[test]
     fn test_microvm_state_snapshot() {
-        let vmm = default_vmm_with_devices();
+        let vmm = vmm_with_devices(default_vmm());
         let states = vmm.device_manager.save();
 
         // Only checking that all devices are saved, actual device state
         // is tested by that device's tests.
-        assert_eq!(states.mmio_state.block_devices.len(), 1);
-        assert_eq!(states.mmio_state.net_devices.len(), 1);
-        assert!(states.mmio_state.vsock_device.is_some());
-        assert!(states.mmio_state.balloon_device.is_some());
+        let VirtioDevicesState::Mmio(mmio_state) = &states.virtio_state else {
+            panic!("expected MMIO virtio device state");
+        };
+        assert_eq!(mmio_state.block_devices.len(), 1);
+        assert_eq!(mmio_state.net_devices.len(), 1);
+        assert!(mmio_state.vsock_device.is_some());
+        assert!(mmio_state.balloon_device.is_some());
 
         let vcpu_states = vec![VcpuState::default()];
         #[cfg(target_arch = "aarch64")]
@@ -759,71 +834,291 @@ mod tests {
         let restored_microvm_state: MicrovmState = bitcode::deserialize(&serialized_data).unwrap();
 
         assert_eq!(restored_microvm_state.vm_info, microvm_state.vm_info);
-        assert_eq!(
-            restored_microvm_state.device_states.mmio_state,
-            microvm_state.device_states.mmio_state
-        )
+        let (VirtioDevicesState::Mmio(restored_mmio), VirtioDevicesState::Mmio(mmio)) = (
+            &restored_microvm_state.device_states.virtio_state,
+            &microvm_state.device_states.virtio_state,
+        ) else {
+            panic!("expected MMIO virtio device state");
+        };
+        assert_eq!(restored_mmio, mmio)
+    }
+
+    fn default_load_snapshot_params() -> LoadSnapshotParams {
+        LoadSnapshotParams {
+            snapshot_path: PathBuf::new(),
+            mem_backend: MemBackendConfig {
+                backend_path: PathBuf::new(),
+                backend_type: MemBackendType::File,
+            },
+            track_dirty_pages: false,
+            resume_vm: false,
+            network_overrides: vec![],
+            vsock_override: None,
+            drive_overrides: vec![],
+            pmem_overrides: vec![],
+            clock_realtime: false,
+            huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+        }
     }
 
     #[test]
-    fn test_create_guest_memory() {
-        let mem_state = GuestMemoryState {
-            regions: vec![GuestMemoryRegionState {
-                base_address: 0,
-                size: 0x20000,
-                region_type: GuestRegionType::Dram,
-                plugged: vec![true],
-            }],
+    fn test_apply_device_overrides() {
+        fn check<Tr>(devices: &mut DeviceStates<Tr>) {
+            let params = LoadSnapshotParams {
+                network_overrides: vec![NetworkOverride {
+                    iface_id: String::from("netif"),
+                    host_dev_name: String::from("tap_override"),
+                }],
+                vsock_override: Some(VsockOverride {
+                    uds_path: String::from("/vsock_override"),
+                }),
+                drive_overrides: vec![DriveOverride {
+                    drive_id: String::from("root"),
+                    path_on_host: String::from("/root_override"),
+                }],
+                pmem_overrides: vec![PmemOverride {
+                    id: String::from("pmem"),
+                    path_on_host: String::from("/pmem_override"),
+                }],
+                ..default_load_snapshot_params()
+            };
+            apply_device_overrides(devices, &params).unwrap();
+
+            let net = device_state_mut(&mut devices.net_devices, "netif").unwrap();
+            assert_eq!(net.tap_if_name, "tap_override");
+            let vsock = &devices.vsock_device.as_ref().unwrap().device_state;
+            assert_eq!(vsock.backend.uds_path, "/vsock_override");
+            let Some(BlockState::Virtio(block)) =
+                device_state_mut(&mut devices.block_devices, "root")
+            else {
+                panic!("expected virtio-block device state");
+            };
+            assert_eq!(block.disk_path, "/root_override");
+            let pmem = device_state_mut(&mut devices.pmem_devices, "pmem").unwrap();
+            assert_eq!(pmem.config.path_on_host, "/pmem_override");
+        }
+
+        for (vmm, is_pci) in [(default_vmm(), false), (default_vmm_with_pci(), true)] {
+            let mut states = vmm_with_devices(vmm).device_manager.save().virtio_state;
+            assert_eq!(matches!(states, VirtioDevicesState::Pci(_)), is_pci);
+            match &mut states {
+                VirtioDevicesState::Mmio(devices) => check(devices),
+                VirtioDevicesState::Pci(pci) => check(&mut pci.virtio_devices),
+            }
+        }
+    }
+
+    #[test]
+    fn test_apply_device_overrides_unknown_device() {
+        fn check<Tr>(devices: &mut DeviceStates<Tr>) {
+            // "root" belongs to a block device, so it must not match a network override.
+            let mut params = LoadSnapshotParams {
+                network_overrides: vec![NetworkOverride {
+                    iface_id: String::from("root"),
+                    host_dev_name: String::from("tap_override"),
+                }],
+                ..default_load_snapshot_params()
+            };
+            assert!(matches!(
+                apply_device_overrides(devices, &params),
+                Err(SnapshotStateFromFileError::UnknownNetworkDevice)
+            ));
+
+            params.network_overrides.clear();
+            params.drive_overrides = vec![DriveOverride {
+                drive_id: String::from("netif"),
+                path_on_host: String::from("/netif_override"),
+            }];
+            assert!(matches!(
+                apply_device_overrides(devices, &params),
+                Err(SnapshotStateFromFileError::UnknownBlockDevice)
+            ));
+            params.drive_overrides.clear();
+            params.pmem_overrides = vec![PmemOverride {
+                id: String::from("root"),
+                path_on_host: String::from("/root_override"),
+            }];
+            assert!(matches!(
+                apply_device_overrides(devices, &params),
+                Err(SnapshotStateFromFileError::UnknownPmemDevice)
+            ));
+            params.pmem_overrides.clear();
+            params.vsock_override = Some(VsockOverride {
+                uds_path: String::from("/vsock_override"),
+            });
+            devices.vsock_device = None;
+            assert!(matches!(
+                apply_device_overrides(devices, &params),
+                Err(SnapshotStateFromFileError::UnknownVsockDevice)
+            ));
+        }
+
+        for vmm in [default_vmm(), default_vmm_with_pci()] {
+            let mut states = vmm_with_devices(vmm).device_manager.save().virtio_state;
+            match &mut states {
+                VirtioDevicesState::Mmio(devices) => check(devices),
+                VirtioDevicesState::Pci(pci) => check(&mut pci.virtio_devices),
+            }
+        }
+    }
+
+    #[test]
+    fn test_snapshot_state_sanity_check_memory_hotplug() {
+        let without_device = DevicesState::default();
+        let dram = GuestMemoryRegionState {
+            base_address: 0,
+            size: 0x20000,
+            region_type: GuestRegionType::Dram,
+            plugged: vec![true],
+        };
+        let hotpluggable = default_hotpluggable_region();
+        let mut small_slots = hotpluggable.clone();
+        small_slots.plugged = vec![false; 8192];
+
+        let check = |regions: &[&GuestMemoryRegionState], device_states: &DevicesState| {
+            let mut microvm_state = MicrovmState {
+                device_states: device_states.clone(),
+                vcpu_states: vec![VcpuState::default()],
+                ..Default::default()
+            };
+            microvm_state.vm_state.memory.regions = regions.iter().copied().cloned().collect();
+            snapshot_state_sanity_check(&microvm_state)
         };
 
-        let (_, uffd_regions) =
-            create_guest_memory(&mem_state, false, HugePageConfig::None).unwrap();
+        check(&[&dram], &without_device).unwrap();
+        assert_eq!(
+            check(&[&dram, &hotpluggable], &without_device),
+            Err(SnapShotStateSanityCheckError::HotpluggableMemoryMismatch)
+        );
+        for mut vmm in [default_vmm(), default_vmm_with_pci()] {
+            insert_virtio_mem_device(
+                &mut vmm,
+                &mut default_kernel_cmdline(),
+                &mut EventManager::new().unwrap(),
+                MemoryHotplugConfig {
+                    total_size_mib: 1024,
+                    block_size_mib: 2,
+                    slot_size_mib: 128,
+                },
+            );
+            let with_device = vmm.device_manager.save();
 
-        assert_eq!(uffd_regions.len(), 1);
-        assert_eq!(uffd_regions[0].size, 0x20000);
-        assert_eq!(uffd_regions[0].offset, 0);
-        assert_eq!(uffd_regions[0].page_size, HugePageConfig::None.page_size());
+            check(&[&dram, &hotpluggable], &with_device).unwrap();
+            assert_eq!(
+                check(&[&dram], &with_device),
+                Err(SnapShotStateSanityCheckError::HotpluggableMemoryMismatch)
+            );
+            assert_eq!(
+                check(&[&dram, &hotpluggable, &hotpluggable], &with_device),
+                Err(SnapShotStateSanityCheckError::HotpluggableMemoryMismatch)
+            );
+            assert_eq!(
+                check(&[&dram, &small_slots], &with_device),
+                Err(SnapShotStateSanityCheckError::MemoryHotplugRegionMismatch)
+            );
+        }
     }
 
     #[test]
-    fn test_send_uffd_handshake() {
-        #[allow(deprecated)]
-        let uffd_regions = vec![
-            GuestRegionUffdMapping {
-                base_host_virt_addr: 0,
-                size: 0x100000,
-                offset: 0,
-                page_size: HugePageConfig::None.page_size(),
-                page_size_kib: HugePageConfig::None.page_size(),
-            },
-            GuestRegionUffdMapping {
-                base_host_virt_addr: 0x100000,
-                size: 0x200000,
-                offset: 0,
-                page_size: HugePageConfig::Hugetlbfs2M.page_size(),
-                page_size_kib: HugePageConfig::Hugetlbfs2M.page_size(),
-            },
-        ];
+    fn test_diff_snapshot_after_untracked_device() {
+        let mut vmm = default_vmm();
+        vmm.instance_info.state = crate::vmm_config::instance_info::VmState::Paused;
+        let vm_info = VmInfo::from(&vmm);
+        let snapshot_file = TempFile::new().unwrap();
+        let mem_file = TempFile::new().unwrap();
+        let mut params = CreateSnapshotParams {
+            snapshot_type: SnapshotType::Diff,
+            snapshot_path: snapshot_file.as_path().to_path_buf(),
+            mem_file_path: mem_file.as_path().to_path_buf(),
+            sync_snapshot_files: false,
+        };
+        let diff_rejected = |vmm: &mut Vmm, params: &CreateSnapshotParams| {
+            matches!(
+                create_snapshot(vmm, &vm_info, params),
+                Err(CreateSnapshotError::MicrovmState(MicrovmStateError::NotAllowed(msg)))
+                    if msg.starts_with("Diff snapshots are not allowed")
+            )
+        };
+
+        // As if a passthrough device was hot-plugged and unplugged
+        vmm.can_create_diff_snapshots = false;
+        assert!(diff_rejected(&mut vmm, &params));
+
+        // A failed Full snapshot does not count
+        params.snapshot_type = SnapshotType::Full;
+        params.mem_file_path = "/nonexistent/mem".into();
+        create_snapshot(&mut vmm, &vm_info, &params).unwrap_err();
+        params.snapshot_type = SnapshotType::Diff;
+        params.mem_file_path = mem_file.as_path().to_path_buf();
+        assert!(diff_rejected(&mut vmm, &params));
+
+        params.snapshot_type = SnapshotType::Full;
+        create_snapshot(&mut vmm, &vm_info, &params).unwrap();
+        params.snapshot_type = SnapshotType::Diff;
+        create_snapshot(&mut vmm, &vm_info, &params).unwrap();
+    }
+
+    /// Restoring with `SharedMemfd` hands the handler the uffd and then the memfd, one memfd
+    /// as large as guest memory, laid out like the memory file.
+    #[test]
+    fn test_guest_memory_from_uffd_shared_memfd() {
+        let mem_state = GuestMemoryState {
+            regions: vec![
+                GuestMemoryRegionState {
+                    base_address: 0,
+                    size: 0x20000,
+                    region_type: GuestRegionType::Dram,
+                    plugged: vec![true],
+                },
+                GuestMemoryRegionState {
+                    base_address: 0x100000,
+                    size: 0x10000,
+                    region_type: GuestRegionType::Dram,
+                    plugged: vec![true],
+                },
+            ],
+        };
 
         let uds_path = TempFile::new().unwrap();
         let uds_path = uds_path.as_path();
         std::fs::remove_file(uds_path).unwrap();
-
         let listener = UnixListener::bind(uds_path).expect("Cannot bind to socket path");
 
-        send_uffd_handshake(uds_path, &uffd_regions, &std::io::stdin()).unwrap();
+        let (guest_memory, uffd) =
+            guest_memory_from_shared_memfd(uds_path, &mem_state, false, HugePageConfig::None)
+                .unwrap();
+        let uffd = uffd.unwrap();
+        let (mappings, files) = receive_handshake(&listener);
 
-        let (stream, _) = listener.accept().expect("Cannot listen on UDS socket");
+        assert_eq!(
+            mappings,
+            Handshake::new(guest_memory.iter(), HugePageConfig::None).regions
+        );
+        assert_eq!(files.len(), 2);
+        // The uffd is an anonymous inode, the memfd a regular (shmem) file as large as all the
+        // regions together.
+        assert!(!files[0].metadata().unwrap().file_type().is_file());
+        let memfd = &files[1];
+        assert!(memfd.metadata().unwrap().file_type().is_file());
+        assert_eq!(memfd.metadata().unwrap().len(), 0x30000);
 
-        let mut message_buf = vec![0u8; 1024];
-        let (bytes_read, _) = stream
-            .recv_with_fd(&mut message_buf[..])
-            .expect("Cannot recv_with_fd");
-        message_buf.resize(bytes_read, 0);
+        // What is written through the memfd is what the guest sees, at the region's offset.
+        let page_size = crate::arch::host_page_size();
+        let pattern = vec![0xABu8; page_size];
+        memfd.write_all_at(&pattern, 0x20000).unwrap();
+        let mut read_back = vec![0u8; page_size];
+        guest_memory[1]
+            .read_slice(&mut read_back, MemoryRegionAddress(0))
+            .unwrap();
+        assert_eq!(read_back, pattern);
 
-        let deserialized: Vec<GuestRegionUffdMapping> =
-            serde_json::from_slice(&message_buf).unwrap();
-
-        assert_eq!(uffd_regions, deserialized);
+        // Without sharing, the handshake carries the uffd alone.
+        drop(uffd);
+        let (_, uffd) =
+            guest_memory_from_uffd(uds_path, &mem_state, false, HugePageConfig::None).unwrap();
+        let (_, files) = receive_handshake(&listener);
+        assert!(uffd.is_some());
+        assert_eq!(files.len(), 1);
+        assert!(!files[0].metadata().unwrap().file_type().is_file());
     }
 }

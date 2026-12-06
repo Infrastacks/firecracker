@@ -182,10 +182,7 @@ impl TapTrafficSimulator {
                 &mut libc::socklen_t::try_from(mem::size_of::<libc::sockaddr_storage>()).unwrap(),
             )
         };
-        if ret == -1 {
-            return false;
-        }
-        true
+        ret != -1
     }
 }
 
@@ -250,13 +247,31 @@ pub fn enable(tap: &Tap) {
             c_ulong::from(super::generated::sockios::SIOCSIFFLAGS),
         )
         .unwrap();
+
+    // Raise the MTU to the maximum the tap driver accepts (`MAX_MTU - hard_header_len`), so
+    // that tests can inject frames of up to `ETH_MAX_MTU` bytes (plus the virtio-net header)
+    // and not just the default 1500 bytes.
+    IfReqBuilder::new()
+        .if_name(&tap.if_name)
+        .mtu(i32::try_from(super::generated::ETH_MAX_MTU - super::generated::ETH_HLEN).unwrap())
+        .execute(&sock, c_ulong::from(super::generated::sockios::SIOCSIFMTU))
+        .unwrap();
 }
 
+/// The largest frame (including the virtio-net header) that [`inject_tap_tx_frame`] can push
+/// through the tap: the tap's maximum MTU plus the Ethernet and virtio-net headers.
+#[cfg(test)]
+pub(crate) const MAX_TAP_TX_FRAME_LEN: usize =
+    super::generated::ETH_MAX_MTU as usize + vnet_hdr_len();
+
+/// Push a frame of `len` bytes (including the virtio-net header) to the tap, so that the
+/// device can read it. `len` cannot exceed [`MAX_TAP_TX_FRAME_LEN`].
 #[cfg(test)]
 pub(crate) fn inject_tap_tx_frame(net: &Net, len: usize) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
 
     assert!(len >= vnet_hdr_len());
+    assert!(len <= MAX_TAP_TX_FRAME_LEN);
     let tap_traffic_simulator = TapTrafficSimulator::new(if_index(&net.tap));
     let mut frame = vmm_sys_util::rand::rand_alphanumerics(len - vnet_hdr_len())
         .as_bytes()
@@ -293,7 +308,6 @@ pub mod test {
 
     use event_manager::{EventManager, SubscriberId, SubscriberOps};
 
-    use crate::check_metric_after_block;
     use crate::devices::virtio::device::VirtioDevice;
     use crate::devices::virtio::net::device::vnet_hdr_len;
     use crate::devices::virtio::net::generated::ETH_HLEN;
@@ -330,7 +344,7 @@ pub mod test {
     }
 
     impl<'a> TestHelper<'a> {
-        const QUEUE_SIZE: u16 = 16;
+        pub const QUEUE_SIZE: u16 = 16;
 
         pub fn get_default(mem: &'a GuestMemoryMmap) -> TestHelper<'a> {
             let mut event_manager = EventManager::new().unwrap();
@@ -401,14 +415,13 @@ pub mod test {
             };
 
             // Create the descriptor chain.
-            let mut iter = desc_list.iter().peekable();
             let mut addr = self.data_addr() + addr_offset;
-            while let Some(&(index, len, flags)) = iter.next() {
+            for (i, &(index, len, flags)) in desc_list.iter().enumerate() {
                 let desc = &queue.dtable[index as usize];
-                desc.set(addr, len, flags, 0);
-                if let Some(&&(next_index, _, _)) = iter.peek() {
-                    desc.flags.set(flags | VIRTQ_DESC_F_NEXT);
-                    desc.next.set(next_index);
+                if let Some(&(next_index, _, _)) = desc_list.get(i + 1) {
+                    desc.set(addr, len, flags | VIRTQ_DESC_F_NEXT, next_index);
+                } else {
+                    desc.set(addr, len, flags, 0);
                 }
 
                 addr += u64::from(len);
@@ -433,11 +446,8 @@ pub mod test {
 
             // Inject frame to tap and run epoll.
             let frame = inject_tap_tx_frame(&self.net(), frame_len);
-            check_metric_after_block!(
-                self.net().metrics.rx_packets_count,
-                0,
-                self.event_manager.run_with_timeout(100).unwrap()
-            );
+            self.event_manager.run_with_timeout(100).unwrap();
+            assert_eq!(self.net().metrics.rx_packets_count.count(), 0);
             // Check that the descriptor chain has been discarded.
             assert_eq!(
                 self.net().rx_buffer.used_descriptors,
@@ -467,11 +477,8 @@ pub mod test {
                 0,
                 &[(0, MAX_BUFFER_SIZE as u32, VIRTQ_DESC_F_WRITE)],
             );
-            check_metric_after_block!(
-                self.net().metrics.rx_packets_count,
-                1,
-                self.event_manager.run_with_timeout(100).unwrap()
-            );
+            self.event_manager.run_with_timeout(100).unwrap();
+            assert_eq!(self.net().metrics.rx_packets_count.count(), 1);
             // Check that the expected frame was sent to the Rx queue eventually.
             assert_eq!(self.rxq.used.idx.get(), used_idx + 1);
             assert!(

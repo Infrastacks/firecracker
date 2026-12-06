@@ -5,14 +5,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the THIRD-PARTY file.
 
-use std::collections::VecDeque;
 use std::mem::{self};
 use std::net::Ipv4Addr;
 use std::num::Wrapping;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
-use libc::{EAGAIN, iovec};
+use libc::EAGAIN;
 use vmm_sys_util::eventfd::EventFd;
 
 use super::NET_QUEUE_MAX_SIZE;
@@ -25,26 +24,24 @@ use crate::devices::virtio::generated::virtio_net::{
     VIRTIO_NET_F_MAC, VIRTIO_NET_F_MRG_RXBUF, VIRTIO_NET_F_MTU, virtio_net_hdr_v1,
 };
 use crate::devices::virtio::generated::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
-use crate::devices::virtio::iovec::{
-    IoVecBuffer, IoVecBufferMut, IoVecError, ParsedDescriptorChain,
-};
-use crate::devices::virtio::net::metrics::{NetDeviceMetrics, NetMetricsPerDevice};
+use crate::devices::virtio::iovec::{IoVecBuffer, IoVecBufferMut, IoVecError};
+use crate::devices::virtio::net::metrics::{METRICS as NETMETRICS, NetDeviceMetrics};
 use crate::devices::virtio::net::tap::Tap;
 use crate::devices::virtio::net::{
     MAX_BUFFER_SIZE, NET_QUEUE_SIZES, NetError, NetQueue, RX_INDEX, TX_INDEX, generated,
 };
-use crate::devices::virtio::queue::{DescriptorChain, InvalidAvailIdx, Queue};
+use crate::devices::virtio::queue::{InvalidAvailIdx, Queue, QueueConfig};
 use crate::devices::virtio::transport::{VirtioInterrupt, VirtioInterruptType};
 use crate::devices::{DeviceError, report_net_event_fail};
 use crate::dumbo::pdu::arp::ETH_IPV4_FRAME_LEN;
 use crate::dumbo::pdu::ethernet::{EthernetFrame, PAYLOAD_OFFSET};
 use crate::impl_device_type;
-use crate::logger::{IncMetric, METRICS, error};
+use crate::logger::{IncMetric, METRICS, error, warn};
 use crate::mmds::data_store::Mmds;
 use crate::mmds::ns::MmdsNetworkStack;
 use crate::rate_limiter::{BucketUpdate, RateLimiter, TokenType};
 use crate::utils::net::mac::MacAddr;
-use crate::utils::u64_to_usize;
+use crate::vmm_config::enclave::DmbSizeMib;
 use crate::vstate::memory::{ByteValued, GuestMemoryMmap};
 
 const FRAME_HEADER_MAX_LEN: usize = PAYLOAD_OFFSET + ETH_IPV4_FRAME_LEN;
@@ -100,24 +97,14 @@ pub struct ConfigSpace {
 // SAFETY: `ConfigSpace` contains only PODs in `repr(C)` or `repr(transparent)`, without padding.
 unsafe impl ByteValued for ConfigSpace {}
 
-#[derive(Debug, thiserror::Error, displaydoc::Display)]
-enum AddRxBufferError {
-    /// Error while parsing new buffer: {0}
-    Parsing(#[from] IoVecError),
-    /// RX buffer is too small
-    BufferTooSmall,
-}
-
 /// A map of all the memory the guest has provided us with for performing RX
 #[derive(Debug)]
 pub struct RxBuffers {
     // minimum size of a usable buffer for doing RX
     pub min_buffer_size: u32,
     // An [`IoVecBufferMut`] covering all the memory we have available for receiving network
-    // frames.
+    // frames, and the `DescriptorChain`s it is made of.
     pub iovec: IoVecBufferMut<NET_QUEUE_MAX_SIZE>,
-    // A map of which part of the memory belongs to which `DescriptorChain` object
-    pub parsed_descriptors: VecDeque<ParsedDescriptorChain>,
     // Buffers that we have used and they are ready to be given back to the guest.
     pub used_descriptors: u16,
     pub used_bytes: u32,
@@ -129,30 +116,17 @@ impl RxBuffers {
         Ok(Self {
             min_buffer_size: 0,
             iovec: IoVecBufferMut::new()?,
-            parsed_descriptors: VecDeque::with_capacity(NET_QUEUE_MAX_SIZE.into()),
             used_descriptors: 0,
             used_bytes: 0,
         })
     }
 
-    /// Add a new `DescriptorChain` that we received from the RX queue in the buffer.
-    ///
-    /// SAFETY: The `DescriptorChain` cannot be referencing the same memory location as any other
-    /// `DescriptorChain`. (See also related comment in
-    /// [`IoVecBufferMut::append_descriptor_chain`]).
-    unsafe fn add_buffer(
-        &mut self,
-        mem: &GuestMemoryMmap,
-        head: DescriptorChain,
-    ) -> Result<(), AddRxBufferError> {
-        // SAFETY: descriptor chain cannot be referencing the same memory location as another chain
-        let parsed_dc = unsafe { self.iovec.append_descriptor_chain(mem, head)? };
-        if parsed_dc.length < self.min_buffer_size {
-            self.iovec.drop_chain_back(&parsed_dc);
-            return Err(AddRxBufferError::BufferTooSmall);
-        }
-        self.parsed_descriptors.push_back(parsed_dc);
-        Ok(())
+    /// Reset the RX buffers to their initial state.
+    fn clear(&mut self) {
+        self.iovec.clear();
+        self.used_descriptors = 0;
+        self.used_bytes = 0;
+        self.min_buffer_size = 0;
     }
 
     /// Returns the total size of available space in the buffer.
@@ -161,18 +135,20 @@ impl RxBuffers {
         self.iovec.len()
     }
 
-    /// Mark the first `size` bytes of available memory as used.
+    /// Hands the first `bytes_written` bytes of the buffer back to the guest as one frame.
     ///
-    /// # Safety:
+    /// The frame fills the chains front to back; each chain it spans gets a used ring entry with
+    /// its share of the bytes, the first one gets the number of chains in its header, and they
+    /// all leave the buffer.
     ///
-    /// * The `RxBuffers` should include at least one parsed `DescriptorChain`.
-    /// * `size` needs to be smaller or equal to total length of the first `DescriptorChain` stored
-    ///   in the `RxBuffers`.
-    unsafe fn mark_used(&mut self, mut bytes_written: u32, rx_queue: &mut Queue) {
+    /// # Panics
+    ///
+    /// Panics if the buffer holds no chain, or fewer than `bytes_written` bytes.
+    fn mark_used(&mut self, mem: &GuestMemoryMmap, mut bytes_written: u32, rx_queue: &mut Queue) {
         self.used_bytes = bytes_written;
 
         let mut used_heads: u16 = 0;
-        for parsed_dc in self.parsed_descriptors.iter() {
+        for parsed_dc in self.iovec.chains.iter() {
             let used_bytes = bytes_written.min(parsed_dc.length);
             // Safe because we know head_index isn't out of bounds
             rx_queue
@@ -186,28 +162,26 @@ impl RxBuffers {
                 break;
             }
         }
+        assert_eq!(bytes_written, 0, "fewer bytes in the chains than written");
 
         // We need to set num_buffers before dropping chains from `self.iovec`. Otherwise
         // when we set headers, we will iterate over new, yet unused chains instead of the ones
         // we need.
-        self.header_set_num_buffers(used_heads);
+        self.header_set_num_buffers(mem, used_heads);
         for _ in 0..used_heads {
-            let parsed_dc = self
-                .parsed_descriptors
-                .pop_front()
-                .expect("This should never happen if write to the buffer succeeded.");
-            self.iovec.drop_chain_front(&parsed_dc);
+            self.iovec.drop_chain_front();
         }
     }
 
     /// Write the number of descriptors used in VirtIO header
-    fn header_set_num_buffers(&mut self, nr_descs: u16) {
+    fn header_set_num_buffers(&mut self, mem: &GuestMemoryMmap, nr_descs: u16) {
         // We can unwrap here, because we have checked before that the `IoVecBufferMut` holds at
         // least one buffer with the proper size, depending on the feature negotiation. In any
         // case, the buffer holds memory of at least `std::mem::size_of::<virtio_net_hdr_v1>()`
         // bytes.
         self.iovec
             .write_all_volatile_at(
+                mem,
                 &nr_descs.to_le_bytes(),
                 std::mem::offset_of!(virtio_net_hdr_v1, num_buffers),
             )
@@ -221,18 +195,6 @@ impl RxBuffers {
         self.used_descriptors = 0;
         self.used_bytes = 0;
     }
-
-    /// Return a slice of iovecs for the first slice in the buffer.
-    /// Panics if there are no parsed descriptors.
-    fn single_chain_slice_mut(&mut self) -> &mut [iovec] {
-        let nr_iovecs = self.parsed_descriptors[0].nr_iovecs as usize;
-        &mut self.iovec.as_iovec_mut_slice()[..nr_iovecs]
-    }
-
-    /// Return a slice of iovecs for all descriptor chains in the buffer.
-    fn all_chains_slice_mut(&mut self) -> &mut [iovec] {
-        self.iovec.as_iovec_mut_slice()
-    }
 }
 
 /// VirtIO network device.
@@ -242,6 +204,7 @@ impl RxBuffers {
 #[derive(Debug)]
 pub struct Net {
     pub(crate) id: String,
+    pub(crate) dmb_size_mib: Option<DmbSizeMib>,
 
     /// The backend for this device: a tap.
     pub tap: Tap,
@@ -317,9 +280,17 @@ impl Net {
             queue_evts.push(EventFd::new(libc::EFD_NONBLOCK).map_err(NetError::EventFd)?);
             queues.push(Queue::new(size));
         }
+        let metrics = Arc::clone(
+            NETMETRICS
+                .write()
+                .unwrap()
+                .entry(id.clone())
+                .or_insert_with(|| Arc::new(NetDeviceMetrics::default())),
+        );
 
         Ok(Net {
             id: id.clone(),
+            dmb_size_mib: None,
             tap,
             avail_features,
             acked_features: 0u64,
@@ -334,7 +305,7 @@ impl Net {
             device_state: DeviceState::Inactive,
             activate_evt: EventFd::new(libc::EFD_NONBLOCK).map_err(NetError::EventFd)?,
             mmds_ns: None,
-            metrics: NetMetricsPerDevice::alloc(id),
+            metrics,
             tx_buffer: Default::default(),
             rx_buffer: RxBuffers::new()?,
         })
@@ -489,12 +460,19 @@ impl Net {
         while let Some(head) = queue.pop_or_enable_notification()? {
             let index = head.index;
             // SAFETY: we are only using this `DescriptorChain` here.
-            if let Err(err) = unsafe { self.rx_buffer.add_buffer(mem, head) } {
+            let added = unsafe {
+                self.rx_buffer.iovec.append_descriptor_chain(
+                    mem,
+                    head,
+                    self.rx_buffer.min_buffer_size,
+                )
+            };
+            if let Err(err) = added {
                 self.metrics.rx_fails.inc();
 
                 // If guest uses dirty tricks to make us add more descriptors than
                 // we can hold, just stop processing.
-                if matches!(err, AddRxBufferError::Parsing(IoVecError::IovDequeOverflow)) {
+                if matches!(err, IoVecError::IovDequeOverflow) {
                     error!("net: Could not add an RX descriptor: {err}");
                     queue.undo_pop();
                     break;
@@ -547,7 +525,7 @@ impl Net {
         //    does not filter IPv4 packets. Operators deploying Firecracker
         //    based services should implement host-level firewall rules to
         //    restrict guest egress traffic.
-        // 3. Preventing this TOCTOU by copying packets to to a host buffer
+        // 3. Preventing this TOCTOU by copying packets to a host buffer
         //    before routing decisions would significantly reduce guest-to-host
         //    TCP throughput, which is not justifiable given the mitigations
         //    available at host-level.
@@ -598,7 +576,7 @@ impl Net {
         }
 
         let _metric = net_metrics.tap_write_agg.record_latency_metrics();
-        match Self::write_tap(tap, frame_iovec) {
+        match frame_iovec.writev_to(tap) {
             Ok(_) => {
                 let len = u64::from(frame_iovec.len());
                 net_metrics.tx_bytes_count.add(len);
@@ -630,7 +608,12 @@ impl Net {
             }
         }
 
-        if let Some(ns) = self.mmds_ns.as_mut()
+        // This is safe since we checked in the event handler that the device is activated. Taken
+        // once here: everything below works on disjoint fields of `self`, so the borrow can be
+        // held across the frame's reception.
+        let mem = &self.device_state.active_state().unwrap().mem;
+
+        let len = if let Some(ns) = self.mmds_ns.as_mut()
             && let Some(len) =
                 ns.write_next_frame(frame_bytes_from_buf_mut(&mut self.rx_frame_buf)?)
         {
@@ -638,38 +621,37 @@ impl Net {
             METRICS.mmds.tx_frames.inc();
             METRICS.mmds.tx_bytes.add(len as u64);
             init_vnet_hdr(&mut self.rx_frame_buf);
-            self.rx_buffer
-                .iovec
-                .write_all_volatile_at(&self.rx_frame_buf[..vnet_hdr_len() + len], 0)?;
+            self.rx_buffer.iovec.write_all_volatile_at(
+                mem,
+                &self.rx_frame_buf[..vnet_hdr_len() + len],
+                0,
+            )?;
             // SAFETY:
             // * len will never be bigger that u32::MAX because mmds is bound
             // by the size of `self.rx_frame_buf` which is MAX_BUFFER_SIZE size.
-            let len: u32 = (vnet_hdr_len() + len).try_into().unwrap();
-
+            (vnet_hdr_len() + len).try_into().unwrap()
+        } else {
+            // Without VIRTIO_NET_F_MRG_RXBUF a frame must fit in a single chain, so `readv` only
+            // gets the first one. With it a frame can span chains but is never longer than
+            // `MAX_BUFFER_SIZE`, so `readv` only gets the chains that can hold that much. We
+            // ensured above that `self.rx_buffer` has at least one `DescriptorChain` parsed in it.
+            let min_capacity = if self.has_feature(VIRTIO_NET_F_MRG_RXBUF as u64) {
+                MAX_BUFFER_SIZE
+            } else {
+                self.rx_buffer.iovec.chains[0].length as usize
+            };
+            let len = self
+                .rx_buffer
+                .iovec
+                .readv_from(mem, &self.tap, min_capacity)
+                .map_err(NetError::IO)?;
             // SAFETY:
-            // * We checked that `rx_buffer` includes at least one `DescriptorChain`
-            // * `rx_frame_buf` has size of `MAX_BUFFER_SIZE` and all `DescriptorChain` objects are
-            //   at least that big.
-            unsafe {
-                self.rx_buffer.mark_used(len, &mut self.queues[RX_INDEX]);
-            }
-            return Ok(Some(len));
-        }
+            // * len will never be bigger that u32::MAX
+            len.try_into().unwrap()
+        };
 
-        // SAFETY:
-        // * We ensured that `self.rx_buffer` has at least one DescriptorChain parsed in it.
-        let len = unsafe { self.read_tap().map_err(NetError::IO) }?;
-        // SAFETY:
-        // * len will never be bigger that u32::MAX
-        let len: u32 = len.try_into().unwrap();
-
-        // SAFETY:
-        // * `rx_buffer` has at least one `DescriptorChain`
-        // * `read_tap` passes the first `DescriptorChain` to `readv` so we can't have read more
-        //   bytes than its capacity.
-        unsafe {
-            self.rx_buffer.mark_used(len, &mut self.queues[RX_INDEX]);
-        }
+        self.rx_buffer
+            .mark_used(mem, len, &mut self.queues[RX_INDEX]);
         Ok(Some(len))
     }
 
@@ -858,24 +840,6 @@ impl Net {
         self.tx_rate_limiter.update_buckets(tx_bytes, tx_ops);
     }
 
-    /// Reads a frame from the TAP device inside the first descriptor held by `self.rx_buffer`.
-    ///
-    /// # Safety
-    ///
-    /// `self.rx_buffer` needs to have at least one descriptor chain parsed
-    pub unsafe fn read_tap(&mut self) -> std::io::Result<usize> {
-        let slice = if self.has_feature(VIRTIO_NET_F_MRG_RXBUF as u64) {
-            self.rx_buffer.all_chains_slice_mut()
-        } else {
-            self.rx_buffer.single_chain_slice_mut()
-        };
-        self.tap.read_iovec(slice)
-    }
-
-    fn write_tap(tap: &mut Tap, buf: &IoVecBuffer) -> std::io::Result<usize> {
-        tap.write_iovec(buf)
-    }
-
     /// Process a single RX queue event.
     ///
     /// This is called by the event manager responding to the guest adding a new
@@ -989,6 +953,14 @@ impl VirtioDevice for Net {
         &self.id
     }
 
+    fn dmb_size_mib(&self) -> Option<DmbSizeMib> {
+        self.dmb_size_mib
+    }
+
+    fn set_default_dmb_size(&mut self) {
+        self.dmb_size_mib.get_or_insert_default();
+    }
+
     fn avail_features(&self) -> u64 {
         self.avail_features
     }
@@ -1001,16 +973,20 @@ impl VirtioDevice for Net {
         self.acked_features = acked_features;
     }
 
-    fn queues(&self) -> &[Queue] {
-        &self.queues
+    fn num_queues(&self) -> usize {
+        self.queues.len()
     }
 
-    fn queues_mut(&mut self) -> &mut [Queue] {
-        &mut self.queues
+    fn queue_config(&self, index: usize) -> Option<&QueueConfig> {
+        self.queues.get(index).map(|queue| &queue.config)
     }
 
-    fn queue_events(&self) -> &[EventFd] {
-        &self.queue_evts
+    fn queue_config_mut(&mut self, index: usize) -> Option<&mut QueueConfig> {
+        self.queues.get_mut(index).map(|queue| &mut queue.config)
+    }
+
+    fn queue_event(&self, index: usize) -> Option<&EventFd> {
+        self.queue_evts.get(index)
     }
 
     fn interrupt_trigger(&self) -> &dyn VirtioInterrupt {
@@ -1021,35 +997,17 @@ impl VirtioDevice for Net {
             .deref()
     }
 
-    fn read_config(&self, offset: u64, data: &mut [u8]) {
-        if let Some(config_space_bytes) = self.config_space.as_slice().get(u64_to_usize(offset)..) {
-            let len = config_space_bytes.len().min(data.len());
-            data[..len].copy_from_slice(&config_space_bytes[..len]);
-        } else {
-            error!("Failed to read config space");
-            self.metrics.cfg_fails.inc();
-        }
+    fn config_as_bytes(&self) -> &[u8] {
+        self.config_space.as_slice()
     }
 
     fn write_config(&mut self, offset: u64, data: &[u8]) {
-        let config_space_bytes = self.config_space.as_mut_slice();
-        let start = usize::try_from(offset).ok();
-        let end = start.and_then(|s| s.checked_add(data.len()));
-        // Only the guest_mac field (bytes 0..size_of::<MacAddr>()) is writable by the guest.
-        // All other fields (status, max_virtqueue_pairs, mtu) are read-only device fields.
-        let Some(dst) = start
-            .zip(end)
-            .filter(|&(_, end)| end <= std::mem::size_of::<MacAddr>())
-            .and_then(|(start, end)| config_space_bytes.get_mut(start..end))
-        else {
-            error!("Failed to write config space");
-            self.metrics.cfg_fails.inc();
-            return;
-        };
-
-        dst.copy_from_slice(data);
-        self.guest_mac = Some(self.config_space.guest_mac);
-        self.metrics.mac_address_updates.inc();
+        self.metrics.cfg_fails.inc();
+        warn!(
+            "virtio-net: guest driver attempted to write device config (offset={:#x}, len={:#x})",
+            offset,
+            data.len()
+        );
     }
 
     fn activate(
@@ -1057,6 +1015,8 @@ impl VirtioDevice for Net {
         mem: GuestMemoryMmap,
         interrupt: Arc<dyn VirtioInterrupt>,
     ) -> Result<(), ActivateError> {
+        assert!(!self.is_activated());
+
         for q in self.queues.iter_mut() {
             q.initialize(&mem)
                 .map_err(ActivateError::QueueMemoryError)?;
@@ -1088,6 +1048,26 @@ impl VirtioDevice for Net {
         self.device_state.is_activated()
     }
 
+    fn deactivate(&mut self) {
+        self.device_state = DeviceState::Inactive;
+    }
+
+    fn _reset(&mut self) -> bool {
+        self.rx_buffer.clear();
+        self.tx_buffer.clear();
+        true
+    }
+
+    fn reset_queues(&mut self) {
+        self.queues.iter_mut().for_each(Queue::reset);
+    }
+
+    fn commit_dirty(&self) {
+        for queue in &self.queues {
+            queue.commit_dirty();
+        }
+    }
+
     /// Prepare saving state
     fn prepare_save(&mut self) {
         // We shouldn't be messing with the queue if the device is not activated.
@@ -1101,8 +1081,7 @@ impl VirtioDevice for Net {
         self.rx_buffer.finish_frame(&mut self.queues[RX_INDEX]);
         // Reset the parsed available descriptors, so we will re-parse them
         self.queues[RX_INDEX].next_avail -=
-            Wrapping(u16::try_from(self.rx_buffer.parsed_descriptors.len()).unwrap());
-        self.rx_buffer.parsed_descriptors.clear();
+            Wrapping(u16::try_from(self.rx_buffer.iovec.chains.len()).unwrap());
         self.rx_buffer.iovec.clear();
         self.rx_buffer.used_bytes = 0;
         self.rx_buffer.used_descriptors = 0;
@@ -1113,16 +1092,15 @@ impl VirtioDevice for Net {
 #[macro_use]
 #[allow(clippy::cast_possible_truncation)]
 pub mod tests {
+    use std::mem;
     use std::net::Ipv4Addr;
     use std::os::fd::AsRawFd;
     use std::str::FromStr;
     use std::time::Duration;
-    use std::{mem, thread};
 
-    use vm_memory::GuestAddress;
+    use vm_memory::{GuestAddress, GuestMemoryBackend};
 
     use super::*;
-    use crate::check_metric_after_block;
     use crate::devices::virtio::generated::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
     use crate::devices::virtio::iovec::IoVecBuffer;
     use crate::devices::virtio::net::NET_QUEUE_SIZES;
@@ -1131,19 +1109,20 @@ pub mod tests {
     };
     use crate::devices::virtio::net::test_utils::test::TestHelper;
     use crate::devices::virtio::net::test_utils::{
-        NetEvent, NetQueue, TapTrafficSimulator, default_net, enable, if_index,
-        inject_tap_tx_frame, set_mac,
+        MAX_TAP_TX_FRAME_LEN, NetEvent, NetQueue, TapTrafficSimulator, default_net, enable,
+        if_index, inject_tap_tx_frame, set_mac,
     };
     use crate::devices::virtio::queue::VIRTQ_DESC_F_WRITE;
-    use crate::devices::virtio::test_utils::VirtQueue;
+    use crate::devices::virtio::test_utils::{VirtQueue, default_interrupt};
     use crate::dumbo::EthernetFrame;
     use crate::dumbo::pdu::arp::{ETH_IPV4_FRAME_LEN, EthIPv4ArpFrame};
     use crate::dumbo::pdu::ethernet::ETHERTYPE_ARP;
     use crate::logger::IncMetric;
     use crate::rate_limiter::{BucketUpdate, RateLimiter, TokenBucket, TokenType};
-    use crate::test_utils::single_region_mem;
+    use crate::test_utils::{single_region_mem, single_region_mem_dirty_tracking};
     use crate::utils::net::mac::{MAC_ADDR_LEN, MacAddr};
-    use crate::vstate::memory::{Address, GuestMemory};
+    use crate::vstate::memory::Address;
+    use utils::time::MockClock;
 
     impl Net {
         pub fn finish_frame(&mut self) {
@@ -1158,6 +1137,12 @@ pub mod tests {
         let offset = std::mem::offset_of!(virtio_net_hdr_v1, num_buffers);
         frame[offset] = bytes[0];
         frame[offset + 1] = bytes[1];
+    }
+
+    #[test]
+    fn test_queue_accessors() {
+        let mut net = crate::devices::virtio::net::test_utils::default_net();
+        crate::devices::virtio::test_utils::check_queue_accessors(&mut net);
     }
 
     #[test]
@@ -1228,7 +1213,7 @@ pub mod tests {
     #[test]
     fn test_mtu_advertised() {
         // "net-device%d" asks the kernel to assign a unique tap index.
-        let mut net = Net::new(
+        let net = Net::new(
             "mtu-test".to_string(),
             "net-device%d",
             None,
@@ -1278,59 +1263,63 @@ pub mod tests {
     }
 
     #[test]
-    fn test_virtio_device_read_config() {
+    fn test_config_as_bytes() {
         let mut net = default_net();
         set_mac(&mut net, MacAddr::from_str("11:22:33:44:55:66").unwrap());
 
-        // Test `read_config()`. This also validates the MAC was properly configured.
+        // Validate config_as_bytes returns the MAC address.
         let mac = MacAddr::from_str("11:22:33:44:55:66").unwrap();
-        let mut config_mac = [0u8; MAC_ADDR_LEN as usize];
-        net.read_config(0, &mut config_mac);
-        assert_eq!(&config_mac, mac.get_bytes());
-
-        // Invalid read.
-        config_mac = [0u8; MAC_ADDR_LEN as usize];
-        net.read_config(u64::from(MAC_ADDR_LEN), &mut config_mac);
-        assert_eq!(config_mac, [0u8, 0u8, 0u8, 0u8, 0u8, 0u8]);
+        let config = net.config_as_bytes();
+        assert_eq!(&config[..MAC_ADDR_LEN as usize], mac.get_bytes());
     }
 
     #[test]
-    fn test_virtio_device_rewrite_config() {
+    fn test_virtio_device_config_space_is_read_only() {
         let mut net = default_net();
-        set_mac(&mut net, MacAddr::from_str("11:22:33:44:55:66").unwrap());
+        let initial_mac = MacAddr::from_str("11:22:33:44:55:66").unwrap();
+        set_mac(&mut net, initial_mac);
 
-        let new_config: [u8; MAC_ADDR_LEN as usize] = [0x66, 0x55, 0x44, 0x33, 0x22, 0x11];
-        net.write_config(0, &new_config);
-        let mut new_config_read = [0u8; MAC_ADDR_LEN as usize];
-        net.read_config(0, &mut new_config_read);
-        assert_eq!(new_config, new_config_read);
+        let initial_bytes: [u8; MAC_ADDR_LEN as usize] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
 
-        // Check that the guest MAC was updated.
-        let expected_guest_mac = MacAddr::from_bytes_unchecked(&new_config);
-        assert_eq!(expected_guest_mac, net.guest_mac.unwrap());
-        assert_eq!(net.metrics.mac_address_updates.count(), 1);
+        // Sanity check: the configured MAC is what the guest reads back.
+        let mut config_read = [0u8; MAC_ADDR_LEN as usize];
+        net.read_config(0, &mut config_read);
+        assert_eq!(config_read, initial_bytes);
+        assert_eq!(net.guest_mac.unwrap(), initial_mac);
 
-        // Partial write (this is how the kernel sets a new mac address) - byte by byte.
-        let new_config = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
-        for i in 0..new_config.len() {
-            net.write_config(i as u64, &new_config[i..=i]);
+        // A 6-byte write to offset 0 must be rejected and leave both the
+        // config space bytes and the device's stored guest_mac unchanged.
+        let attempted_bytes: [u8; MAC_ADDR_LEN as usize] = [0x66, 0x55, 0x44, 0x33, 0x22, 0x11];
+        let cfg_fails_before = net.metrics.cfg_fails.count();
+        net.write_config(0, &attempted_bytes);
+        net.read_config(0, &mut config_read);
+        assert_eq!(config_read, initial_bytes);
+        assert_eq!(net.guest_mac.unwrap(), initial_mac);
+        assert_eq!(net.metrics.cfg_fails.count(), cfg_fails_before + 1);
+
+        // Single-byte writes covering the MAC region must also be rejected
+        // without changing state.
+        let cfg_fails_before = net.metrics.cfg_fails.count();
+        for i in 0..attempted_bytes.len() {
+            net.write_config(i as u64, &attempted_bytes[i..=i]);
         }
-        net.read_config(0, &mut new_config_read);
-        assert_eq!(new_config, new_config_read);
+        net.read_config(0, &mut config_read);
+        assert_eq!(config_read, initial_bytes);
+        assert_eq!(net.guest_mac.unwrap(), initial_mac);
+        assert_eq!(
+            net.metrics.cfg_fails.count(),
+            cfg_fails_before + attempted_bytes.len() as u64
+        );
 
-        // Invalid write.
-        net.write_config(5, &new_config);
-        // Verify old config was untouched.
-        new_config_read = [0u8; MAC_ADDR_LEN as usize];
-        net.read_config(0, &mut new_config_read);
-        assert_eq!(new_config, new_config_read);
-
-        // Large offset that may cause an overflow.
-        net.write_config(u64::MAX, &new_config);
-        // Verify old config was untouched.
-        new_config_read = [0u8; MAC_ADDR_LEN as usize];
-        net.read_config(0, &mut new_config_read);
-        assert_eq!(new_config, new_config_read);
+        // Out-of-range and overflowing offsets must be rejected without
+        // changing state.
+        let cfg_fails_before = net.metrics.cfg_fails.count();
+        net.write_config(5, &attempted_bytes);
+        net.write_config(u64::MAX, &attempted_bytes);
+        net.read_config(0, &mut config_read);
+        assert_eq!(config_read, initial_bytes);
+        assert_eq!(net.guest_mac.unwrap(), initial_mac);
+        assert_eq!(net.metrics.cfg_fails.count(), cfg_fails_before + 2);
     }
 
     #[test]
@@ -1341,11 +1330,8 @@ pub mod tests {
 
         th.add_desc_chain(NetQueue::Rx, 0, &[(0, 4096, VIRTQ_DESC_F_WRITE)]);
         th.net().queue_evts[RX_INDEX].read().unwrap();
-        check_metric_after_block!(
-            th.net().metrics.event_fails,
-            1,
-            th.simulate_event(NetEvent::RxQueue)
-        );
+        th.simulate_event(NetEvent::RxQueue);
+        assert_eq!(th.net().metrics.event_fails.count(), 1);
 
         // Check that the used queue didn't advance.
         assert_eq!(th.rxq.used.idx.get(), 0);
@@ -1364,11 +1350,8 @@ pub mod tests {
             ],
         );
         let mut frame = inject_tap_tx_frame(&th.net(), 1000);
-        check_metric_after_block!(
-            th.net().metrics.rx_fails,
-            1,
-            th.event_manager.run_with_timeout(100).unwrap()
-        );
+        th.event_manager.run_with_timeout(100).unwrap();
+        assert_eq!(th.net().metrics.rx_fails.count(), 1);
         th.rxq.check_used_elem(0, 0, 0);
         header_set_num_buffers(frame.as_mut_slice(), 1);
         th.check_rx_queue_resume(&frame);
@@ -1396,6 +1379,9 @@ pub mod tests {
         th.add_desc_chain(NetQueue::Rx, 0, &[(0, 10, VIRTQ_DESC_F_WRITE)]);
         let mut frame = th.check_rx_discarded_buffer(1000);
         th.rxq.check_used_elem(0, 0, 0);
+        // The rejected chain left no trace in the RX buffer.
+        assert!(th.net().rx_buffer.iovec.is_empty());
+        assert_eq!(th.net().rx_buffer.iovec.chains.len(), 0);
 
         header_set_num_buffers(frame.as_mut_slice(), 1);
         th.check_rx_queue_resume(&frame);
@@ -1487,11 +1473,8 @@ pub mod tests {
 
         // Inject frame to tap and run epoll.
         let mut frame = inject_tap_tx_frame(&th.net(), 1000);
-        check_metric_after_block!(
-            th.net().metrics.rx_packets_count,
-            1,
-            th.event_manager.run_with_timeout(100).unwrap()
-        );
+        th.event_manager.run_with_timeout(100).unwrap();
+        assert_eq!(th.net().metrics.rx_packets_count.count(), 1);
 
         // Check that the used queue has advanced.
         assert_eq!(th.rxq.used.idx.get(), 4);
@@ -1547,11 +1530,8 @@ pub mod tests {
         );
         // Inject frame to tap and run epoll.
         let mut frame = inject_tap_tx_frame(&th.net(), 1000);
-        check_metric_after_block!(
-            th.net().metrics.rx_packets_count,
-            1,
-            th.event_manager.run_with_timeout(100).unwrap()
-        );
+        th.event_manager.run_with_timeout(100).unwrap();
+        assert_eq!(th.net().metrics.rx_packets_count.count(), 1);
 
         // Check that the frame wasn't deferred.
         assert!(th.net().rx_buffer.used_descriptors == 0);
@@ -1614,11 +1594,8 @@ pub mod tests {
         // Inject 2 frames to tap and run epoll.
         let mut frame_1 = inject_tap_tx_frame(&th.net(), 200);
         let mut frame_2 = inject_tap_tx_frame(&th.net(), 300);
-        check_metric_after_block!(
-            th.net().metrics.rx_packets_count,
-            2,
-            th.event_manager.run_with_timeout(100).unwrap()
-        );
+        th.event_manager.run_with_timeout(100).unwrap();
+        assert_eq!(th.net().metrics.rx_packets_count.count(), 2);
 
         // Check that the frames weren't deferred.
         assert!(th.net().rx_buffer.used_bytes == 0);
@@ -1661,6 +1638,198 @@ pub mod tests {
         rx_multiple_frames(th);
     }
 
+    /// A single region at guest address 0 with dirty page tracking enabled.
+    /// Receive a frame of `frame_len` bytes into Rx chains of `chain_lens` bytes (one
+    /// descriptor each) and check that exactly the pages the frame was written to are marked
+    /// dirty. The frame fills the chains in order, so with VIRTIO_NET_F_MRG_RXBUF a frame longer
+    /// than the first chain spans several of them.
+    fn rx_dirty_tracking(
+        mut th: TestHelper,
+        mem: &GuestMemoryMmap,
+        chain_lens: &[u32],
+        frame_len: usize,
+    ) {
+        use crate::arch::host_page_size;
+        use crate::vstate::memory::{Bitmap, GuestMemoryExtension};
+
+        let page_size = host_page_size() as u64;
+        let page_of = |addr: u64| addr & !(page_size - 1);
+        th.activate_net();
+
+        // One chain per entry, `2 * MAX_BUFFER_SIZE` apart so that no page is shared between
+        // chains, starting one page past the queues so that used-ring writes cannot dirty a
+        // page shared with buffer data.
+        for (i, &len) in chain_lens.iter().enumerate() {
+            th.add_desc_chain(
+                NetQueue::Rx,
+                page_size + 2 * MAX_BUFFER_SIZE as u64 * i as u64,
+                &[(i as u16, len, VIRTQ_DESC_F_WRITE)],
+            );
+        }
+        mem.reset_dirty();
+
+        let frame = inject_tap_tx_frame(&th.net(), frame_len);
+        // Capture the value before as callers might have done something that increases this
+        // metric's value before the call.
+        let count = th.net().metrics.rx_packets_count.count();
+        th.event_manager.run_with_timeout(100).unwrap();
+        assert_eq!(th.net().metrics.rx_packets_count.count(), count + 1);
+
+        // How much of the frame landed in each chain: the chains are filled front to back.
+        let mut remaining = frame.len() as u32;
+        let written: Vec<u32> = chain_lens
+            .iter()
+            .map(|&len| {
+                let w = remaining.min(len);
+                remaining -= w;
+                w
+            })
+            .collect();
+        assert_eq!(remaining, 0, "frame does not fit in the chains");
+        let used_chains = written.iter().take_while(|&&w| w > 0).count();
+
+        // The used chains were returned to the guest, each with its share of the frame; the
+        // others are still parsed.
+        assert_eq!(
+            th.net().rx_buffer.iovec.chains.len(),
+            chain_lens.len() - used_chains
+        );
+        assert_eq!(th.rxq.used.idx.get(), used_chains as u16);
+        for (i, &written) in written.iter().enumerate().take(used_chains) {
+            th.rxq.check_used_elem(i as u16, i as u16, written);
+        }
+
+        let dirty = |addr: u64| {
+            mem.find_region(GuestAddress(0))
+                .unwrap()
+                .bitmap()
+                .dirty_at(addr as usize)
+        };
+        for (i, (&len, &written)) in chain_lens.iter().zip(&written).enumerate() {
+            let start = th.rxq.dtable[i].addr.get();
+            let end = start + u64::from(len);
+            let written_end = start + u64::from(written); // exclusive
+
+            // Every page touched by the frame is dirty...
+            let mut addr = start;
+            while addr < written_end {
+                assert!(dirty(addr), "chain {i}: page at {addr:#x} should be dirty");
+                addr = page_of(addr) + page_size;
+            }
+            // ...and the rest of the chain, from the first page past the written bytes, is not.
+            // A chain nothing was written into is clean from its first page.
+            let mut addr = if written == 0 {
+                start
+            } else {
+                assert!(dirty(written_end - 1));
+                page_of(written_end - 1) + page_size
+            };
+            while addr < end {
+                assert!(!dirty(addr), "chain {i}: page at {addr:#x} should be clean");
+                addr = page_of(addr) + page_size;
+            }
+        }
+
+        // The helper drops the queue at the end of the test, and a queue must not be dropped
+        // with uncommitted used ring writes.
+        th.net().commit_dirty();
+    }
+
+    /// Frame sizes exercising the dirty tracking: within a page, spanning a page boundary,
+    /// several pages, and the largest frame that can be pushed through the tap.
+    fn dirty_tracking_frame_sizes() -> Vec<usize> {
+        let page_size = crate::arch::host_page_size();
+        vec![
+            1000,
+            page_size + 1,
+            3 * page_size + page_size / 2,
+            MAX_TAP_TX_FRAME_LEN,
+        ]
+    }
+
+    #[test]
+    fn test_rx_dirty_tracking() {
+        // Without VIRTIO_NET_F_MRG_RXBUF every chain must hold a whole frame, so the frame
+        // always lands in the first one and the second stays parsed and clean.
+        let chain_lens = [MAX_BUFFER_SIZE as u32; 2];
+        for frame_len in dirty_tracking_frame_sizes() {
+            let mem = single_region_mem_dirty_tracking(5 * MAX_BUFFER_SIZE);
+            let th = TestHelper::get_default(&mem);
+            rx_dirty_tracking(th, &mem, &chain_lens, frame_len);
+        }
+    }
+
+    #[test]
+    fn test_rx_dirty_tracking_mrg() {
+        // With VIRTIO_NET_F_MRG_RXBUF chains can be small: the first holds two pages, so frames
+        // longer than that spill into the second, and the third always stays parsed and clean.
+        let page_size = crate::arch::host_page_size() as u32;
+        let chain_lens = [
+            2 * page_size,
+            MAX_BUFFER_SIZE as u32,
+            MAX_BUFFER_SIZE as u32,
+        ];
+        for frame_len in dirty_tracking_frame_sizes() {
+            let mem = single_region_mem_dirty_tracking(7 * MAX_BUFFER_SIZE);
+            let mut th = TestHelper::get_default(&mem);
+            // VIRTIO_NET_F_MRG_RXBUF is not enabled by default
+            th.net().acked_features = 1 << VIRTIO_NET_F_MRG_RXBUF;
+            rx_dirty_tracking(th, &mem, &chain_lens, frame_len);
+        }
+    }
+
+    #[test]
+    fn test_rx_mrg_largest_frame_small_chains() {
+        // With VIRTIO_NET_F_MRG_RXBUF, `readv` only gets the chains that the largest frame
+        // needs, out of a full queue of small ones. The largest frame must still land whole.
+        let page_size = crate::arch::host_page_size() as u32;
+        let chain_lens = [2 * page_size; TestHelper::QUEUE_SIZE as usize];
+        let mem = single_region_mem_dirty_tracking((2 * chain_lens.len() + 1) * MAX_BUFFER_SIZE);
+        let mut th = TestHelper::get_default(&mem);
+        th.net().acked_features = 1 << VIRTIO_NET_F_MRG_RXBUF;
+        rx_dirty_tracking(th, &mem, &chain_lens, MAX_TAP_TX_FRAME_LEN);
+    }
+
+    #[test]
+    fn test_rx_no_mrg_frame_stays_in_first_chain() {
+        // Without VIRTIO_NET_F_MRG_RXBUF, `readv` only gets the first chain, even when the frame
+        // is longer than it: the tap truncates the frame instead of spilling it into the next.
+        let page_size = crate::arch::host_page_size() as u64;
+        let chain_len = 2 * page_size as u32;
+        let mem = single_region_mem_dirty_tracking(
+            (2 * usize::from(TestHelper::QUEUE_SIZE) + 1) * MAX_BUFFER_SIZE,
+        );
+        let mut th = TestHelper::get_default(&mem);
+        // No VIRTIO_NET_F_MRG_RXBUF and no TSO, so chains only need to hold an MTU-sized frame.
+        th.net().acked_features = 0;
+        th.activate_net();
+        for i in 0..TestHelper::QUEUE_SIZE {
+            th.add_desc_chain(
+                NetQueue::Rx,
+                page_size + 2 * MAX_BUFFER_SIZE as u64 * u64::from(i),
+                &[(i, chain_len, VIRTQ_DESC_F_WRITE)],
+            );
+        }
+
+        inject_tap_tx_frame(&th.net(), chain_len as usize + 1);
+        // Capture the value before as callers might have done something that increases this
+        // metric's value before the call.
+        let count = th.net().metrics.rx_packets_count.count();
+        th.event_manager.run_with_timeout(100).unwrap();
+        assert_eq!(th.net().metrics.rx_packets_count.count(), count + 1);
+
+        assert_eq!(th.rxq.used.idx.get(), 1);
+        th.rxq.check_used_elem(0, 0, chain_len);
+        assert_eq!(
+            th.net().rx_buffer.iovec.chains.len(),
+            usize::from(TestHelper::QUEUE_SIZE) - 1
+        );
+
+        // The helper drops the queue at the end of the test, and a queue must not be dropped
+        // with uncommitted used ring writes.
+        th.net().commit_dirty();
+    }
+
     fn rx_mrg_rxbuf_only(mut th: TestHelper) {
         th.activate_net();
 
@@ -1676,11 +1845,8 @@ pub mod tests {
         );
         // Inject frame to tap and run epoll.
         let mut frame = inject_tap_tx_frame(&th.net(), 1000);
-        check_metric_after_block!(
-            th.net().metrics.rx_packets_count,
-            1,
-            th.event_manager.run_with_timeout(100).unwrap()
-        );
+        th.event_manager.run_with_timeout(100).unwrap();
+        assert_eq!(th.net().metrics.rx_packets_count.count(), 1);
 
         // Check that the frame wasn't deferred.
         assert!(th.net().rx_buffer.used_bytes == 0);
@@ -1729,11 +1895,8 @@ pub mod tests {
 
         th.add_desc_chain(NetQueue::Tx, 0, &[(0, 4096, 0)]);
         th.net().queue_evts[TX_INDEX].read().unwrap();
-        check_metric_after_block!(
-            th.net().metrics.event_fails,
-            1,
-            th.simulate_event(NetEvent::TxQueue)
-        );
+        th.simulate_event(NetEvent::TxQueue);
+        assert_eq!(th.net().metrics.event_fails.count(), 1);
 
         // Check that the used queue didn't advance.
         assert_eq!(th.txq.used.idx.get(), 0);
@@ -1774,11 +1937,8 @@ pub mod tests {
 
         // Send an invalid frame (too small, VNET header missing).
         th.add_desc_chain(NetQueue::Tx, 0, &[(0, 1, 0)]);
-        check_metric_after_block!(
-            th.net().metrics.tx_malformed_frames,
-            1,
-            th.event_manager.run_with_timeout(100)
-        );
+        th.event_manager.run_with_timeout(100).unwrap();
+        assert_eq!(th.net().metrics.tx_malformed_frames.count(), 1);
 
         // Check that the used queue advanced.
         assert_eq!(th.txq.used.idx.get(), 1);
@@ -1805,11 +1965,8 @@ pub mod tests {
             0,
             &[(0, (MAX_BUFFER_SIZE + 1).try_into().unwrap(), 0)],
         );
-        check_metric_after_block!(
-            th.net().metrics.tx_malformed_frames,
-            1,
-            th.event_manager.run_with_timeout(100)
-        );
+        let _ = th.event_manager.run_with_timeout(100);
+        assert_eq!(th.net().metrics.tx_malformed_frames.count(), 1);
 
         // Check that the used queue advanced.
         assert_eq!(th.txq.used.idx.get(), 1);
@@ -1832,11 +1989,8 @@ pub mod tests {
 
         // Send an invalid frame (too small, VNET header missing).
         th.add_desc_chain(NetQueue::Tx, 0, &[(0, 0, 0)]);
-        check_metric_after_block!(
-            th.net().metrics.tx_malformed_frames,
-            1,
-            th.event_manager.run_with_timeout(100)
-        );
+        let _ = th.event_manager.run_with_timeout(100);
+        assert_eq!(th.net().metrics.tx_malformed_frames.count(), 1);
 
         // Check that the used queue advanced.
         assert_eq!(th.txq.used.idx.get(), 1);
@@ -1875,11 +2029,8 @@ pub mod tests {
 
         // One frame is valid, one will not be handled because it includes write-only memory
         // so that leaves us with 2 malformed (no vnet header) frames.
-        check_metric_after_block!(
-            th.net().metrics.tx_malformed_frames,
-            2,
-            th.event_manager.run_with_timeout(100)
-        );
+        let _ = th.event_manager.run_with_timeout(100);
+        assert_eq!(th.net().metrics.tx_malformed_frames.count(), 2);
 
         // Check that the used queue advanced.
         assert_eq!(th.txq.used.idx.get(), 4);
@@ -1910,11 +2061,8 @@ pub mod tests {
         th.add_desc_chain(NetQueue::Tx, 0, &desc_list);
         let frame = th.write_tx_frame(&desc_list, 1000);
 
-        check_metric_after_block!(
-            th.net().metrics.tx_packets_count,
-            1,
-            th.event_manager.run_with_timeout(100).unwrap()
-        );
+        th.event_manager.run_with_timeout(100).unwrap();
+        assert_eq!(th.net().metrics.tx_packets_count.count(), 1);
 
         // Check that the used queue advanced.
         assert_eq!(th.txq.used.idx.get(), 1);
@@ -1943,11 +2091,8 @@ pub mod tests {
         th.add_desc_chain(NetQueue::Tx, 0, &desc_list);
         let _ = th.write_tx_frame(&desc_list, 1000);
 
-        check_metric_after_block!(
-            th.net().metrics.tap_write_fails,
-            1,
-            th.event_manager.run_with_timeout(100).unwrap()
-        );
+        th.event_manager.run_with_timeout(100).unwrap();
+        assert_eq!(th.net().metrics.tap_write_fails.count(), 1);
 
         // Check that the used queue advanced.
         assert_eq!(th.txq.used.idx.get(), 1);
@@ -1978,11 +2123,8 @@ pub mod tests {
         th.add_desc_chain(NetQueue::Tx, 500, &desc_list);
         let frame_2 = th.write_tx_frame(&desc_list, 600);
 
-        check_metric_after_block!(
-            th.net().metrics.tx_packets_count,
-            2,
-            th.event_manager.run_with_timeout(100).unwrap()
-        );
+        th.event_manager.run_with_timeout(100).unwrap();
+        assert_eq!(th.net().metrics.tx_packets_count.count(), 2);
 
         // Check that the used queue advanced.
         assert_eq!(th.txq.used.idx.get(), 2);
@@ -2042,19 +2184,24 @@ pub mod tests {
         let mem = single_region_mem(2 * MAX_BUFFER_SIZE);
         let rxq = VirtQueue::new(GuestAddress(0), &mem, 16);
         net.queues[RX_INDEX] = rxq.create_queue();
+        // Receiving a frame marks guest memory dirty, which needs the device to be activated.
+        net.device_state = DeviceState::Activated(ActiveState {
+            mem: mem.clone(),
+            interrupt: default_interrupt(),
+        });
 
-        // Inject a fake buffer in the devices buffers, otherwise we won't be able to receive the
-        // MMDS frame. One iovec will be just fine.
-        let mut fake_buffer = vec![0u8; MAX_BUFFER_SIZE];
-        let iov_buffer = IoVecBufferMut::from(fake_buffer.as_mut_slice());
-        net.rx_buffer.iovec = iov_buffer;
-        net.rx_buffer
-            .parsed_descriptors
-            .push_back(ParsedDescriptorChain {
-                head_index: 1,
-                length: 1024,
-                nr_iovecs: 1,
-            });
+        // Give the device an RX buffer in guest memory, otherwise we won't be able to receive the
+        // MMDS frame. One descriptor chain of `MAX_BUFFER_SIZE` bytes will be just fine.
+        rxq.dtable[0].set(
+            rxq.end().raw_value(),
+            MAX_BUFFER_SIZE as u32,
+            VIRTQ_DESC_F_WRITE,
+            0,
+        );
+        rxq.avail.ring[0].set(0);
+        rxq.avail.idx.set(1);
+        net.parse_rx_descriptors().unwrap();
+        assert_eq!(net.rx_buffer.iovec.chains.len(), 1);
 
         let src_mac = MacAddr::from_str("11:11:11:11:11:11").unwrap();
         let src_ip = Ipv4Addr::new(10, 1, 2, 3);
@@ -2069,29 +2216,23 @@ pub mod tests {
 
         // Call the code which sends the packet to the host or MMDS.
         // Validate the frame was consumed by MMDS and that the metrics reflect that.
-        check_metric_after_block!(
-            &METRICS.mmds.rx_accepted,
-            1,
-            assert!(
-                Net::write_to_mmds_or_tap(
-                    net.mmds_ns.as_mut(),
-                    &mut net.tx_rate_limiter,
-                    &mut headers,
-                    &buffer,
-                    &mut net.tap,
-                    Some(src_mac),
-                    &net.metrics,
-                )
-                .unwrap()
+        assert!(
+            Net::write_to_mmds_or_tap(
+                net.mmds_ns.as_mut(),
+                &mut net.tx_rate_limiter,
+                &mut headers,
+                &buffer,
+                &mut net.tap,
+                Some(src_mac),
+                &net.metrics,
             )
+            .unwrap()
         );
+        assert_eq!(METRICS.mmds.rx_accepted.count(), 1);
 
         // Validate that MMDS has a response and we can retrieve it.
-        check_metric_after_block!(
-            &METRICS.mmds.tx_frames,
-            1,
-            net.read_from_mmds_or_tap().unwrap()
-        );
+        net.read_from_mmds_or_tap().unwrap();
+        assert_eq!(METRICS.mmds.tx_frames.count(), 1);
     }
 
     #[test]
@@ -2109,34 +2250,29 @@ pub mod tests {
         let mut headers = vec![0; frame_hdr_len()];
 
         // Check that a legit MAC doesn't affect the spoofed MAC metric.
-        check_metric_after_block!(
-            net.metrics.tx_spoofed_mac_count,
-            0,
-            Net::write_to_mmds_or_tap(
-                net.mmds_ns.as_mut(),
-                &mut net.tx_rate_limiter,
-                &mut headers,
-                &buffer,
-                &mut net.tap,
-                Some(guest_mac),
-                &net.metrics,
-            )
+        let _ = Net::write_to_mmds_or_tap(
+            net.mmds_ns.as_mut(),
+            &mut net.tx_rate_limiter,
+            &mut headers,
+            &buffer,
+            &mut net.tap,
+            Some(guest_mac),
+            &net.metrics,
         );
+        assert_eq!(net.metrics.tx_spoofed_mac_count.count(), 0);
 
         // Check that a spoofed MAC increases our spoofed MAC metric.
-        check_metric_after_block!(
-            net.metrics.tx_spoofed_mac_count,
-            1,
-            Net::write_to_mmds_or_tap(
-                net.mmds_ns.as_mut(),
-                &mut net.tx_rate_limiter,
-                &mut headers,
-                &buffer,
-                &mut net.tap,
-                Some(not_guest_mac),
-                &net.metrics,
-            )
-        );
+        Net::write_to_mmds_or_tap(
+            net.mmds_ns.as_mut(),
+            &mut net.tx_rate_limiter,
+            &mut headers,
+            &buffer,
+            &mut net.tap,
+            Some(not_guest_mac),
+            &net.metrics,
+        )
+        .unwrap();
+        assert_eq!(net.metrics.tx_spoofed_mac_count.count(), 1);
     }
 
     #[test]
@@ -2147,19 +2283,13 @@ pub mod tests {
 
         // RX rate limiter events should error since the limiter is not blocked.
         // Validate that the event failed and failure was properly accounted for.
-        check_metric_after_block!(
-            th.net().metrics.event_fails,
-            1,
-            th.simulate_event(NetEvent::RxRateLimiter)
-        );
+        th.simulate_event(NetEvent::RxRateLimiter);
+        assert_eq!(th.net().metrics.event_fails.count(), 1);
 
         // TX rate limiter events should error since the limiter is not blocked.
         // Validate that the event failed and failure was properly accounted for.
-        check_metric_after_block!(
-            th.net().metrics.event_fails,
-            1,
-            th.simulate_event(NetEvent::TxRateLimiter)
-        );
+        th.simulate_event(NetEvent::TxRateLimiter);
+        assert_eq!(th.net().metrics.event_fails.count(), 2);
     }
 
     // Cannot easily test failures for:
@@ -2177,11 +2307,8 @@ pub mod tests {
         // The RX queue is empty and there is a deferred frame.
         th.net().rx_buffer.used_descriptors = 1;
         th.net().rx_buffer.used_bytes = 100;
-        check_metric_after_block!(
-            th.net().metrics.no_rx_avail_buffer,
-            1,
-            th.simulate_event(NetEvent::Tap)
-        );
+        th.simulate_event(NetEvent::Tap);
+        assert_eq!(th.net().metrics.no_rx_avail_buffer.count(), 1);
 
         // We need to set this here to false, otherwise the device will try to
         // handle a deferred frame, it will fail and will never try to read from
@@ -2194,11 +2321,8 @@ pub mod tests {
             0,
             &[(0, MAX_BUFFER_SIZE as u32, VIRTQ_DESC_F_WRITE)],
         );
-        check_metric_after_block!(
-            th.net().metrics.tap_read_fails,
-            1,
-            th.simulate_event(NetEvent::Tap)
-        );
+        th.simulate_event(NetEvent::Tap);
+        assert_eq!(th.net().metrics.tap_read_fails.count(), 1);
 
         // dropping th would double close the tap fd, so leak it
         std::mem::forget(th);
@@ -2210,13 +2334,10 @@ pub mod tests {
         let mut th = TestHelper::get_default(&mem);
         th.activate_net();
 
-        th.net().rx_rate_limiter = RateLimiter::new(0, 0, 0, 0, 0, 0).unwrap();
+        th.net().rx_rate_limiter = RateLimiter::new(0, 0, 0, 0, 0, 0);
         // There is no actual event on the rate limiter's timerfd.
-        check_metric_after_block!(
-            th.net().metrics.event_fails,
-            1,
-            th.simulate_event(NetEvent::RxRateLimiter)
-        );
+        th.simulate_event(NetEvent::RxRateLimiter);
+        assert_eq!(th.net().metrics.event_fails.count(), 1);
     }
 
     #[test]
@@ -2225,14 +2346,11 @@ pub mod tests {
         let mut th = TestHelper::get_default(&mem);
         th.activate_net();
 
-        th.net().tx_rate_limiter = RateLimiter::new(0, 0, 0, 0, 0, 0).unwrap();
+        th.net().tx_rate_limiter = RateLimiter::new(0, 0, 0, 0, 0, 0);
         th.simulate_event(NetEvent::TxRateLimiter);
         // There is no actual event on the rate limiter's timerfd.
-        check_metric_after_block!(
-            th.net().metrics.event_fails,
-            1,
-            th.simulate_event(NetEvent::TxRateLimiter)
-        );
+        th.simulate_event(NetEvent::TxRateLimiter);
+        assert_eq!(th.net().metrics.event_fails.count(), 2);
     }
 
     #[test]
@@ -2244,7 +2362,8 @@ pub mod tests {
         // Test TX bandwidth rate limiting
         {
             // create bandwidth rate limiter that allows 40960 bytes/s with bucket size 4096 bytes
-            let mut rl = RateLimiter::new(0x1000, 0, 100, 0, 0, 0).unwrap();
+            let tx_clock = MockClock::new();
+            let mut rl = RateLimiter::new_mocked(0x1000, 0, 100, 0, 0, 0, &tx_clock);
             // use up the budget
             assert!(rl.consume(0x1000, TokenType::Bytes));
 
@@ -2274,18 +2393,14 @@ pub mod tests {
                 assert_eq!(th.net().metrics.tx_rate_limiter_throttled.count(), 2);
             }
 
-            // wait for 100ms to give the rate-limiter timer a chance to replenish
-            // wait for an extra 100ms to make sure the timerfd event makes its way from the kernel
-            thread::sleep(Duration::from_millis(200));
+            // Advance the shared virtual clock past the refill timer (100ms).
+            tx_clock.advance(Duration::from_millis(100));
 
             // following TX procedure should succeed because bandwidth should now be available
             {
                 // tx_count increments 1 from write_to_mmds_or_tap()
-                check_metric_after_block!(
-                    th.net().metrics.tx_count,
-                    1,
-                    th.simulate_event(NetEvent::TxRateLimiter)
-                );
+                th.simulate_event(NetEvent::TxRateLimiter);
+                assert_eq!(th.net().metrics.tx_count.count(), 1);
                 // This should be still blocked. We managed to send the first frame, but
                 // not enough budget for the second
                 assert!(th.net().tx_rate_limiter.is_blocked());
@@ -2293,16 +2408,13 @@ pub mod tests {
                 assert_eq!(th.txq.used.idx.get(), 1);
             }
 
-            thread::sleep(Duration::from_millis(200));
+            tx_clock.advance(Duration::from_millis(100));
 
             // following TX procedure should succeed to handle the second frame as well
             {
                 // tx_count increments 1 from write_to_mmds_or_tap()
-                check_metric_after_block!(
-                    th.net().metrics.tx_count,
-                    1,
-                    th.simulate_event(NetEvent::TxRateLimiter)
-                );
+                th.simulate_event(NetEvent::TxRateLimiter);
+                assert_eq!(th.net().metrics.tx_count.count(), 2);
                 // validate the rate_limiter is no longer blocked
                 assert!(!th.net().tx_rate_limiter.is_blocked());
                 // make sure the data queue advance one more place
@@ -2313,7 +2425,8 @@ pub mod tests {
         // Test RX bandwidth rate limiting
         {
             // create bandwidth rate limiter that allows 2000 bytes/s with bucket size 1000 bytes
-            let mut rl = RateLimiter::new(1000, 0, 1000, 0, 0, 0).unwrap();
+            let rx_clock = MockClock::new();
+            let mut rl = RateLimiter::new_mocked(1000, 0, 1000, 0, 0, 0, &rx_clock);
 
             // set up RX
             assert!(th.net().rx_buffer.used_descriptors == 0);
@@ -2325,8 +2438,7 @@ pub mod tests {
 
             let mut frame = inject_tap_tx_frame(&th.net(), 1000);
 
-            // use up the budget (do it after injecting the tx frame, as socket communication is
-            // slow enough that the ratelimiter could replenish in the meantime).
+            // use up the budget
             assert!(rl.consume(1000, TokenType::Bytes));
 
             // set this rx rate limiter to be used
@@ -2359,18 +2471,15 @@ pub mod tests {
                 assert_eq!(th.net().metrics.rx_rate_limiter_throttled.count(), 2);
             }
 
-            // wait for 1000ms to give the rate-limiter timer a chance to replenish
-            // wait for an extra 1000ms to make sure the timerfd event makes its way from the kernel
-            thread::sleep(Duration::from_millis(2000));
+            // Advance the shared virtual clock by the full refill time (1000ms), replenishing the
+            // bucket and firing the limiter's timer — deterministic, no sleeping.
+            rx_clock.advance(Duration::from_millis(1000));
 
             // following RX procedure should succeed because bandwidth should now be available
             {
                 // no longer throttled
-                check_metric_after_block!(
-                    th.net().metrics.rx_rate_limiter_throttled,
-                    0,
-                    th.simulate_event(NetEvent::RxRateLimiter)
-                );
+                th.simulate_event(NetEvent::RxRateLimiter);
+                assert_eq!(th.net().metrics.rx_rate_limiter_throttled.count(), 2);
                 // validate the rate_limiter is no longer blocked
                 assert!(!th.net().rx_rate_limiter.is_blocked());
                 // make sure the virtio queue operation completed this time
@@ -2398,7 +2507,8 @@ pub mod tests {
         // Test TX ops rate limiting
         {
             // create ops rate limiter that allows 10 ops/s with bucket size 1 ops
-            let mut rl = RateLimiter::new(0, 0, 0, 1, 0, 100).unwrap();
+            let tx_clock = MockClock::new();
+            let mut rl = RateLimiter::new_mocked(0, 0, 0, 1, 0, 100, &tx_clock);
             // use up the budget
             assert!(rl.consume(1, TokenType::Ops));
 
@@ -2410,11 +2520,8 @@ pub mod tests {
             {
                 // trigger the TX handler
                 th.add_desc_chain(NetQueue::Tx, 0, &[(0, 4096, 0)]);
-                check_metric_after_block!(
-                    th.net().metrics.tx_rate_limiter_throttled,
-                    1,
-                    th.simulate_event(NetEvent::TxQueue)
-                );
+                th.simulate_event(NetEvent::TxQueue);
+                assert_eq!(th.net().metrics.tx_rate_limiter_throttled.count(), 1);
 
                 // assert that limiter is blocked
                 assert!(th.net().tx_rate_limiter.is_blocked());
@@ -2422,18 +2529,14 @@ pub mod tests {
                 assert_eq!(th.txq.used.idx.get(), 0);
             }
 
-            // wait for 100ms to give the rate-limiter timer a chance to replenish
-            // wait for an extra 100ms to make sure the timerfd event makes its way from the kernel
-            thread::sleep(Duration::from_millis(200));
+            // Advance the shared virtual clock past the refill timer (100ms).
+            tx_clock.advance(Duration::from_millis(100));
 
             // following TX procedure should succeed because ops should now be available
             {
                 // no longer throttled
-                check_metric_after_block!(
-                    th.net().metrics.tx_rate_limiter_throttled,
-                    0,
-                    th.simulate_event(NetEvent::TxRateLimiter)
-                );
+                th.simulate_event(NetEvent::TxRateLimiter);
+                assert_eq!(th.net().metrics.tx_rate_limiter_throttled.count(), 1);
                 // validate the rate_limiter is no longer blocked
                 assert!(!th.net().tx_rate_limiter.is_blocked());
                 // make sure the data queue advanced
@@ -2444,7 +2547,8 @@ pub mod tests {
         // Test RX ops rate limiting
         {
             // create ops rate limiter that allows 2 ops/s with bucket size 1 ops
-            let mut rl = RateLimiter::new(0, 0, 0, 1, 0, 1000).unwrap();
+            let rx_clock = MockClock::new();
+            let mut rl = RateLimiter::new_mocked(0, 0, 0, 1, 0, 1000, &rx_clock);
 
             // set up RX
             assert!(th.net().rx_buffer.used_descriptors == 0);
@@ -2464,11 +2568,8 @@ pub mod tests {
             // following RX procedure should fail because of ops rate limiting
             {
                 // trigger the RX handler
-                check_metric_after_block!(
-                    th.net().metrics.rx_rate_limiter_throttled,
-                    1,
-                    th.simulate_event(NetEvent::Tap)
-                );
+                th.simulate_event(NetEvent::Tap);
+                assert_eq!(th.net().metrics.rx_rate_limiter_throttled.count(), 1);
 
                 // assert that limiter is blocked
                 assert!(th.net().rx_rate_limiter.is_blocked());
@@ -2495,9 +2596,8 @@ pub mod tests {
                 assert_eq!(th.rxq.used.idx.get(), 0);
             }
 
-            // wait for 1000ms to give the rate-limiter timer a chance to replenish
-            // wait for an extra 1000ms to make sure the timerfd event makes its way from the kernel
-            thread::sleep(Duration::from_millis(2000));
+            // Advance the shared virtual clock by the full refill time (1000ms).
+            rx_clock.advance(Duration::from_millis(1000));
 
             // following RX procedure should succeed because ops should now be available
             {
@@ -2524,8 +2624,8 @@ pub mod tests {
         let mut th = TestHelper::get_default(&mem);
         th.activate_net();
 
-        th.net().rx_rate_limiter = RateLimiter::new(10, 0, 10, 2, 0, 2).unwrap();
-        th.net().tx_rate_limiter = RateLimiter::new(10, 0, 10, 2, 0, 2).unwrap();
+        th.net().rx_rate_limiter = RateLimiter::new(10, 0, 10, 2, 0, 2);
+        th.net().tx_rate_limiter = RateLimiter::new(10, 0, 10, 2, 0, 2);
 
         let rx_bytes = TokenBucket::new(1000, 1001, 1002).unwrap();
         let rx_ops = TokenBucket::new(1003, 1004, 1005).unwrap();
@@ -2568,13 +2668,14 @@ pub mod tests {
         let net = th.net.lock().unwrap();
 
         // Test queues count (TX and RX).
-        let queues = net.queues();
+        let queues = &net.queues;
         assert_eq!(queues.len(), NET_QUEUE_SIZES.len());
-        assert_eq!(queues[RX_INDEX].size, th.rxq.size());
-        assert_eq!(queues[TX_INDEX].size, th.txq.size());
+        assert_eq!(queues[RX_INDEX].config.size, th.rxq.size());
+        assert_eq!(queues[TX_INDEX].config.size, th.txq.size());
 
         // Test corresponding queues events.
-        assert_eq!(net.queue_events().len(), NET_QUEUE_SIZES.len());
+        assert_eq!(net.num_queues(), NET_QUEUE_SIZES.len());
+        assert!((0..net.num_queues()).all(|index| net.queue_event(index).is_some()));
 
         // Test interrupts.
         assert!(
@@ -2597,8 +2698,49 @@ pub mod tests {
         th.activate_net();
 
         let net = th.net();
-        let queues = net.queues();
+        let queues = &net.queues;
         assert!(queues[RX_INDEX].uses_notif_suppression);
         assert!(queues[TX_INDEX].uses_notif_suppression);
+    }
+
+    #[test]
+    fn test_reset() {
+        let mem = single_region_mem(2 * MAX_BUFFER_SIZE);
+        let mut th = TestHelper::get_default(&mem);
+        th.activate_net();
+
+        assert!(th.net().is_activated());
+        assert!(th.net().reset());
+        assert!(!th.net().is_activated());
+        assert_eq!(th.net().acked_features(), 0);
+    }
+
+    #[test]
+    fn test_reset_marks_used_rings_dirty() {
+        use crate::arch::host_page_size;
+        use crate::utils::u64_to_usize;
+        use crate::vstate::memory::{Bitmap, GuestMemoryExtension};
+
+        let page_size = host_page_size();
+        let mem = single_region_mem_dirty_tracking(2 * MAX_BUFFER_SIZE);
+        let mut th = TestHelper::get_default(&mem);
+        th.activate_net();
+        let used_ring = u64_to_usize(th.net().queues[RX_INDEX].config.used_ring_address.0);
+        let dirty_at = |addr: usize| {
+            mem.find_region(GuestAddress(0))
+                .unwrap()
+                .bitmap()
+                .dirty_at(addr)
+        };
+
+        // Write a used element and let the guest reset the device before any snapshot.
+        mem.reset_dirty();
+        th.net().queues[RX_INDEX].add_used(0, 0).unwrap();
+        assert!(!dirty_at(used_ring));
+        assert!(th.net().reset());
+
+        // The reset reported the write; nothing else on the page was touched.
+        assert!(dirty_at(used_ring));
+        assert!(!dirty_at(used_ring + page_size));
     }
 }

@@ -8,7 +8,10 @@ from pathlib import Path
 
 import pytest
 
+from framework.artifacts import ACPI_GUEST_KERNELS, pin_guest_kernel
 from framework.utils_iperf import IPerf3Test, emit_iperf3_metrics
+
+pytestmark = pin_guest_kernel(ACPI_GUEST_KERNELS)
 
 
 def consume_ping_output(ping_putput):
@@ -38,32 +41,35 @@ def consume_ping_output(ping_putput):
 
 
 @pytest.fixture
-def network_microvm(request, uvm_plain_acpi):
-    """Creates a microvm with the networking setup used by the performance tests in this file.
-    This fixture receives its vcpu count via indirect parameterization"""
-
+def network_microvm(uvm, vcpu_count):
+    """Creates a microVM with the networking setup used by this file.
+    This fixture receives its vCPU count from the shared vcpu_count dimension.
+    """
     guest_mem_mib = 1024
-    guest_vcpus = request.param
 
-    vm = uvm_plain_acpi
+    vm = uvm
     vm.spawn(log_level="Info", emit_metrics=True)
-    vm.basic_config(vcpu_count=guest_vcpus, mem_size_mib=guest_mem_mib)
+    vm.basic_config(vcpu_count=vcpu_count, mem_size_mib=guest_mem_mib)
     vm.add_net_iface()
     vm.start()
-    vm.pin_threads(0)
 
     return vm
 
 
 @pytest.mark.nonci
-@pytest.mark.parametrize("network_microvm", [1], indirect=True)
+@pytest.mark.parametrize(
+    "vcpu_count",
+    [1],
+    ids=["1vcpu"],
+    indirect=True,
+)
 def test_network_latency(network_microvm, metrics):
     """
     Test network latency by sending pings from the guest to the host.
     """
+    network_microvm.pin_threads(0)
 
-    rounds = 15
-    request_per_round = 30
+    target_datapoints = 500
     delay = 0.0
 
     metrics.set_dimensions(
@@ -73,23 +79,28 @@ def test_network_latency(network_microvm, metrics):
         }
     )
 
-    samples = []
     host_ip = network_microvm.iface["eth0"]["iface"].host_ip
 
-    for _ in range(rounds):
+    # ping might return less than the requested datapoints, so we need to iterate multiple times.
+    # Note: we're okay with _more_ datapoints than the target
+    collected_datapoints = 0
+    while collected_datapoints < target_datapoints:
         _, ping_output, _ = network_microvm.ssh.check_output(
-            f"ping -c {request_per_round} -i {delay} {host_ip}"
+            f"ping -c {target_datapoints} -i {delay} {host_ip}"
         )
-
-        samples.extend(consume_ping_output(ping_output))
-
-    for sample in samples:
-        metrics.put_metric("ping_latency", sample, "Milliseconds")
+        for sample in consume_ping_output(ping_output):
+            collected_datapoints += 1
+            metrics.put_metric("ping_latency", sample, "Milliseconds")
 
 
 @pytest.mark.nonci
 @pytest.mark.timeout(120)
-@pytest.mark.parametrize("network_microvm", [1, 2], indirect=True)
+@pytest.mark.parametrize(
+    "vcpu_count",
+    [1, 2],
+    ids=["1vcpu", "2vcpu"],
+    indirect=True,
+)
 @pytest.mark.parametrize("payload_length", ["128K", "1024K"], ids=["p128K", "p1024K"])
 @pytest.mark.parametrize("mode", ["g2h", "h2g"])
 def test_network_tcp_throughput(
@@ -102,12 +113,13 @@ def test_network_tcp_throughput(
     """
     Iperf between guest and host in both directions for TCP workload.
     """
+    first_free_cpu = network_microvm.pin_threads(0)
 
     base_port = 5000
     # Time (in seconds) for which iperf "warms up"
     warmup_sec = 5
     # Time (in seconds) for which iperf runs after warmup is done
-    runtime_sec = 20
+    runtime_sec = 10
 
     metrics.set_dimensions(
         {
@@ -128,7 +140,7 @@ def test_network_tcp_throughput(
         connect_to=network_microvm.iface["eth0"]["iface"].host_ip,
         payload_length=payload_length,
     )
-    data = test.run_test(network_microvm.vcpus_count + 2)
+    data = test.run_test(first_free_cpu)
 
     for i, g2h in enumerate(data["g2h"]):
         Path(results_dir / f"g2h_{i}.json").write_text(

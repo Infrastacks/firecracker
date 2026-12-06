@@ -20,16 +20,17 @@ from typing import Dict
 
 import psutil
 import semver
-from packaging import version
 from tenacity import (
     Retrying,
     retry,
     retry_if_exception_type,
     stop_after_attempt,
+    stop_after_delay,
     wait_fixed,
 )
 
 FLUSH_CMD = 'screen -S {session} -X colon "logfile flush 0^M"'
+ONLINE_CPUS_PATH = Path("/sys/devices/system/cpu/online")
 CommandReturn = namedtuple("CommandReturn", "returncode stdout stderr")
 CMDLOG = logging.getLogger("commands")
 
@@ -45,6 +46,20 @@ def get_threads(pid: int) -> dict:
         return threads_map
     except psutil.NoSuchProcess:
         return {}
+
+
+def thread_backtraces(pid: int) -> str:
+    """Return the kernel backtrace of every thread of a process."""
+    backtraces = []
+    for thread_name, thread_pids in get_threads(pid).items():
+        for tid in thread_pids:
+            try:
+                stack = Path(f"/proc/{tid}/stack").read_text("UTF-8")
+            except FileNotFoundError:
+                continue  # thread might've gone away between get_threads() and here
+
+            backtraces.append(f"{thread_name} (pid={tid}):\n{stack}")
+    return "\n".join(backtraces)
 
 
 def get_cpu_affinity(pid: int) -> list:
@@ -133,9 +148,21 @@ def track_cpu_utilization(
 
 
 def get_resident_memory(process: psutil.Process):
-    """Returns current memory utilization in KiB, including used HugeTLBFS"""
+    """Returns current memory utilization in KiB, including used HugeTLBFS and memfds"""
 
     proc_status = Path("/proc", str(process.pid), "status").read_text("utf-8")
+    memfds = [
+        fd
+        for fd in Path("/proc", str(process.pid), "fd").iterdir()
+        if fd.resolve().name.startswith("memfd:guest_mem")
+    ]
+    if memfds:
+        # MADV_DONTNEED unmaps memfd pages without freeing them, so RSS drops while
+        # the memfd still holds the memory. Count what the memfd holds instead.
+        status = dict(line.split(":", 1) for line in proc_status.splitlines())
+        private = sum(int(status[key].split()[0]) for key in ("RssAnon", "RssFile"))
+        return private + sum(fd.stat().st_blocks * 512 for fd in memfds) // 1024
+
     for line in proc_status.splitlines():
         if line.startswith("HugetlbPages:"):  # entry is in KiB
             hugetlbfs_usage = int(line.split()[1])
@@ -168,6 +195,21 @@ def chroot(path):
         os.chdir(working_dir)
 
 
+def parse_cpu_list(cpu_list: str) -> list[int]:
+    """Parse Linux CPU list syntax, e.g. ``0-2,5``."""
+    cpus = []
+    for part in cpu_list.strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            start, end = part.split("-", 1)
+            cpus.extend(range(int(start), int(end) + 1))
+        else:
+            cpus.append(int(part))
+    return cpus
+
+
 class CpuMap:
     """Cpu map from real cpu cores to containers visible cores.
 
@@ -176,23 +218,31 @@ class CpuMap:
     of the machine instead of showing only the container assigned cores.
     This class maps the real assigned host cpu cores to virtual cpu cores,
     starting from 0.
-    """
 
-    arr = []
+    On enclave hosts, CPUs donated to Nitro Enclaves can remain in the
+    container affinity mask while being offline in the parent scheduler. Filter
+    offline CPUs out and recompute the map on each access because the online set
+    changes as enclaves start and stop.
+    """
 
     def __new__(cls, cpu):
         """Instantiate the class field."""
-        assert CpuMap.len() > cpu
-        if not CpuMap.arr:
-            CpuMap.arr = CpuMap._cpus()
-        return CpuMap.arr[cpu]
+        cpus = CpuMap._cpus()
+        assert len(cpus) > cpu
+        return cpus[cpu]
 
     @staticmethod
     def len():
         """Get the host cpus count."""
-        if not CpuMap.arr:
-            CpuMap.arr = CpuMap._cpus()
-        return len(CpuMap.arr)
+        return len(CpuMap._cpus())
+
+    @staticmethod
+    def node_len(node=0):
+        """Get the usable cpu count on one host NUMA node."""
+        cpulist = Path(f"/sys/devices/system/node/node{node}/cpulist").read_text(
+            "ascii"
+        )
+        return len(set(CpuMap._cpus()) & set(parse_cpu_list(cpulist)))
 
     @classmethod
     def _cpus(cls):
@@ -201,13 +251,15 @@ class CpuMap:
         See this issue for details:
         https://github.com/moby/moby/issues/20770.
 
-        Note that this method is called only once when `CpuMap.arr` is
-        initialized.
+        This method is intentionally called on each access, because the online
+        CPU set changes as enclaves start and stop.
         """
         # https://psutil.readthedocs.io/en/latest/#psutil.Process.cpu_affinity
         # > If no argument is passed it returns the current CPU affinity as a
-        # > list of intergers.
-        return psutil.Process().cpu_affinity()
+        # > list of integers.
+        affinity = set(psutil.Process().cpu_affinity())
+        online = set(parse_cpu_list(ONLINE_CPUS_PATH.read_text("ascii").strip()))
+        return sorted(affinity & online)
 
 
 class CmdBuilder:
@@ -282,6 +334,145 @@ def get_stable_rss_mem(uvm, percentage_delta=1):
 
     print("WARNING: RSS readings did not stabilize")
     return second_rss
+
+
+def wait_for_balloon_actual(vm, target_mib, timeout_s=10):
+    """
+    Poll the balloon device's reported ``actual_mib`` until it reaches target_mib.
+    """
+    actual_mib = None
+    for attempt in Retrying(
+        stop=stop_after_delay(timeout_s), wait=wait_fixed(0.5), reraise=True
+    ):
+        with attempt:
+            actual_mib = vm.api.balloon_stats.get().json()["actual_mib"]
+            assert (
+                actual_mib == target_mib
+            ), f"balloon actual_mib {actual_mib} did not reach {target_mib}"
+    return actual_mib
+
+
+FILLMEM_OUTPUT_PATH = "/tmp/fillmem_output.txt"
+FILLMEM_SUCCESS = "Memory filling was successful"
+OOM_SETTLE_S = 5
+
+
+def wait_for_fillmem(ssh_connection, timeout_s=30):
+    """Poll fillmem's status file until the guest reports the run finished."""
+    status = ""
+    for attempt in Retrying(
+        stop=stop_after_delay(timeout_s),
+        wait=wait_fixed(0.5),
+        retry=retry_if_exception_type(AssertionError),
+        reraise=True,
+    ):
+        with attempt:
+            exit_code, stdout, stderr = ssh_connection.run(f"cat {FILLMEM_OUTPUT_PATH}")
+            # fillmem writes a trailing NUL byte.
+            status = stdout.replace("\x00", "").strip()
+            assert (
+                status
+            ), f"fillmem did not report a result (cat exit {exit_code}: {stderr.strip()})"
+    return status
+
+
+def lower_ssh_oom_chance(ssh_connection):
+    """Lure OOM away from ssh process"""
+    logger = logging.getLogger("lower_ssh_oom_chance")
+
+    cmd = "pidof sshd"
+    exit_code, stdout, stderr = ssh_connection.run(cmd)
+    # add something to the logs for troubleshooting
+    if exit_code != 0:
+        logger.error("while running: %s", cmd)
+        logger.error("stdout: %s", stdout)
+        logger.error("stderr: %s", stderr)
+        return
+
+    for pid in stdout.split():
+        cmd = f"choom -n -1000 -p {pid}"
+        exit_code, stdout, stderr = ssh_connection.run(cmd)
+        if exit_code != 0:
+            logger.error("while running: %s", cmd)
+            logger.error("stdout: %s", stdout)
+            logger.error("stderr: %s", stderr)
+
+
+def make_guest_dirty_memory(ssh_connection, amount_mib=32, oom_expected=False):
+    """Tell the guest, over ssh, to dirty `amount` pages of memory."""
+    lower_ssh_oom_chance(ssh_connection)
+
+    # Start fillmem detached so that an OOM kill of the ssh session cannot
+    # abort it. It truncates the status file when done, so remove any
+    # output from a previous run.
+    ssh_connection.check_output(
+        f"rm -f {FILLMEM_OUTPUT_PATH}; "
+        f"nohup /usr/local/bin/fillmem {amount_mib} >/dev/null 2>&1 </dev/null &"
+    )
+
+    if oom_expected:
+        # The guest is meant to come under memory pressure and may stop
+        # responding altogether, so there is no status worth waiting for.
+        # Give the guest kernel time to react instead.
+        time.sleep(OOM_SETTLE_S)
+        return
+
+    status = wait_for_fillmem(ssh_connection)
+    assert (
+        status == FILLMEM_SUCCESS
+    ), f"fillmem failed to dirty {amount_mib} MiB: {status}"
+
+
+FAST_PAGE_FAULT_HELPER_BIN = "/usr/local/bin/fast_page_fault_helper"
+FAST_PAGE_FAULT_HELPER_OUTPUT_PATH = "/tmp/fast_page_fault_helper.out"
+
+
+def wait_for_fast_page_fault_helper_ready(ssh_connection, pid, timeout_s=10):
+    """Poll until fast_page_fault_helper (pid) is blocked in sigwait."""
+    for attempt in Retrying(
+        stop=stop_after_delay(timeout_s),
+        wait=wait_fixed(0.1),
+        retry=retry_if_exception_type(AssertionError),
+        reraise=True,
+    ):
+        with attempt:
+            _, wchan, _ = ssh_connection.run(f"cat /proc/{pid}/wchan")
+            assert (
+                "sigtimedwait" in wchan
+            ), f"fast_page_fault_helper not blocked in sigwait (wchan={wchan!r})"
+
+
+def start_fast_page_fault_helper(ssh_connection, timeout_s=10) -> str:
+    """Start fast_page_fault_helper detached in the guest, wait until it has
+    touched its memory and is blocked in sigwait, and return its pid.
+
+    Callers can then snapshot the VM and/or send SIGUSR1 to the returned pid.
+    """
+    # The helper truncates its output file when it finishes; remove any
+    # leftover from a previous run (e.g. inside a restored snapshot).
+    _, pid, _ = ssh_connection.check_output(
+        f"rm -f {FAST_PAGE_FAULT_HELPER_OUTPUT_PATH}; "
+        f"nohup {FAST_PAGE_FAULT_HELPER_BIN} >/dev/null 2>&1 </dev/null & echo $!"
+    )
+    pid = pid.strip()
+    wait_for_fast_page_fault_helper_ready(ssh_connection, pid, timeout_s)
+    return pid
+
+
+def wait_for_fast_page_fault_helper_output(ssh_connection, pid=None) -> str:
+    """Wait for fast_page_fault_helper to finish and return the duration it
+    reported, in nanoseconds. The helper writes the whole output in the single
+    flush at fclose, so a non-empty file is also a complete one. With `pid`,
+    wait for the helper to exit instead of polling for the file once a second.
+    """
+    if pid:
+        wait = f"tail --pid={pid} -s 0.05 -f /dev/null"
+    else:
+        wait = f"while [ ! -s {FAST_PAGE_FAULT_HELPER_OUTPUT_PATH} ]; do sleep 1; done"
+    _, duration, _ = ssh_connection.check_output(
+        f"{wait}; cat {FAST_PAGE_FAULT_HELPER_OUTPUT_PATH}"
+    )
+    return duration
 
 
 def _format_output_message(proc, stdout, stderr):
@@ -411,7 +602,7 @@ def dump_proc_state(pid):
         # comm in stat is parenthesized and may contain spaces; split after last ')'
         rest = stat.rsplit(")", 1)[1].split()
         # field indexing per proc(5): pid(1) comm(2) state(3) ppid(4) ...
-        # rest[0] is field 3 onwards. exit_state is field 41 → rest[38]
+        # rest[0] is field 3 onwards. exit_state is field 41 -> rest[38]
         if len(rest) > 38:
             log.error("Process %d exit_state (stat[41]): %s", pid, rest[38])
     except (FileNotFoundError, PermissionError, IndexError, ValueError):
@@ -524,7 +715,9 @@ def wait_process_termination(p_pid, timeout=10.0):
             return
         if time.time() >= deadline:
             raise TimeoutError(f"Process {p_pid} did not exit within {timeout}s")
-        time.sleep(0.05)
+        # Processes normally die within a few ms of SIGKILL; poll finely so we
+        # do not pay a coarse sleep on every VM teardown.
+        time.sleep(0.01)
 
 
 def get_firecracker_version_from_toml():
@@ -536,7 +729,7 @@ def get_firecracker_version_from_toml():
     """
     cmd = "cd ../src/firecracker && cargo pkgid | cut -d# -f2 | cut -d: -f2"
     _, stdout, _ = check_output(cmd)
-    return semver.Version.parse(stdout)
+    return semver.Version.parse(stdout.strip())
 
 
 def get_kernel_version(level=2):
@@ -550,11 +743,6 @@ def get_kernel_version(level=2):
             linux_version = linux_version[0:idx]
             break
     return linux_version
-
-
-def supports_hugetlbfs_discard():
-    """Returns True if the kernel supports hugetlbfs discard"""
-    return version.parse(get_kernel_version()) >= version.parse("5.18.0")
 
 
 def generate_mmds_session_token(
@@ -641,9 +829,12 @@ def start_screen_process(screen_log, session_name, binary_path, binary_params):
 
     # Run 'screen -ls' in a retry loop, 30 times with a 1s delay between calls.
     # If the output of 'screen -ls' matches the regex object, it will return the
-    # PID. Otherwise, a RuntimeError will be raised.
+    # PID. Retry both the RuntimeError raised when the output does not match
+    # and the ChildProcessError raised when 'screen -ls' exits non-zero: right
+    # after 'screen -dmS' returns, the session socket may not exist yet, and
+    # 'screen -ls' then fails with "No Sockets found" until it does.
     for attempt in Retrying(
-        retry=retry_if_exception_type(RuntimeError),
+        retry=retry_if_exception_type((RuntimeError, ChildProcessError)),
         stop=stop_after_attempt(30),
         wait=wait_fixed(1),
         reraise=True,

@@ -6,12 +6,17 @@
 import pytest
 
 import framework.utils_cpuid as cpuid_utils
+from framework.artifacts import pin_pci
 from framework.properties import global_props
 from framework.utils_cpu_templates import SUPPORTED_CPU_TEMPLATES
+from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
-pytestmark = pytest.mark.skipif(
-    global_props.cpu_architecture != "x86_64", reason="x86_64 specific tests"
-)
+pytestmark = [
+    pin_vm_backend(VM_BACKEND_KVM),
+    pytest.mark.skipif(
+        global_props.cpu_architecture != "x86_64", reason="x86_64 specific tests"
+    ),
+]
 
 
 # CPU templates designed to provide instruction set feature parity
@@ -28,11 +33,11 @@ def inst_set_cpu_template_fxt(request):
 
 
 @pytest.fixture(name="vm")
-def vm_fxt(uvm_plain_any, inst_set_cpu_template):
+def vm_fxt(uvm, inst_set_cpu_template):
     """
     Create a VM, using the normal CPU templates
     """
-    vm = uvm_plain_any
+    vm = uvm
     vm.spawn()
     vm.basic_config(vcpu_count=1, mem_size_mib=1024, cpu_template=inst_set_cpu_template)
     vm.add_net_iface()
@@ -40,6 +45,8 @@ def vm_fxt(uvm_plain_any, inst_set_cpu_template):
     return vm
 
 
+# The transport plays no part in what is asserted: guest CPU state.
+@pin_pci(True)
 def test_feat_parity_cpuid_mpx(vm):
     """
     Verify that MPX (Memory Protection Extensions) is not enabled in any of the supported CPU templates.
@@ -65,6 +72,8 @@ def test_feat_parity_cpuid_mpx(vm):
     sorted(set(SUPPORTED_CPU_TEMPLATES).intersection(INST_SET_TEMPLATES + ["T2"])),
     indirect=True,
 )
+# The transport plays no part in what is asserted: guest CPU state.
+@pin_pci(True)
 def test_feat_parity_cpuid_inst_set(vm):
     """
     Verify that CPUID feature flags related to instruction sets are properly set

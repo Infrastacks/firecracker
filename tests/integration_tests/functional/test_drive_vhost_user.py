@@ -10,14 +10,18 @@ import pytest
 
 import host_tools.drive as drive_tools
 from framework.utils_drive import partuuid_and_disk_path
+from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 from host_tools.fcmetrics import FcDeviceMetrics
+
+# KVM-only: vhost-user devices are not supported on enclave VMs.
+pytestmark = pin_vm_backend(VM_BACKEND_KVM)
 
 
 @pytest.fixture
-def uvm_vhost_user_plain_any(microvm_factory, guest_kernel, pci_enabled):
+def uvm_vhost_user_plain_any(microvm_factory, vm_backend, guest_kernel, pci_enabled):
     """Builds a plain VM with no root volume"""
     return microvm_factory.build(
-        guest_kernel, None, pci=pci_enabled, monitor_memory=False
+        guest_kernel, None, pci=pci_enabled, backend=vm_backend, monitor_memory=False
     )
 
 
@@ -104,6 +108,13 @@ def test_vhost_user_block(uvm_vhost_user_booted_ro):
         "1-6": "/dev/vda",
     }
     _check_drives(vm, assert_dict, assert_dict.keys())
+
+    # The backend is readonly, so Firecracker should have negotiated
+    # VIRTIO_BLK_F_RO and passed `ro` for the root device.
+    _, stdout, stderr = vm.ssh.run("cat /proc/cmdline")
+    assert stderr == ""
+    assert "root=/dev/vda ro" in stdout
+
     vhost_user_block_metrics.validate(vm)
 
     with pytest.raises(
@@ -293,7 +304,7 @@ def test_partuuid_update(uvm_vhost_user_plain_any, rootfs):
     vhost_user_block_metrics.validate(vm)
 
 
-def test_config_change(uvm_plain_any):
+def test_config_change(uvm):
     """
     Verify handling of block device resize.
     We expect that the guest will start reporting the updated size
@@ -304,7 +315,7 @@ def test_config_change(uvm_plain_any):
     new_sizes = [20, 10, 30]  # MB
     mkfs_mount_cmd = "mkfs.ext4 /dev/vdb && mkdir -p /tmp/tmp && mount /dev/vdb /tmp/tmp && umount /tmp/tmp"
 
-    vm = uvm_plain_any
+    vm = uvm
     vm.spawn(log_level="Info")
     vm.basic_config()
     vm.add_net_iface()

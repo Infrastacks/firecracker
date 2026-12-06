@@ -1,5 +1,6 @@
 # Copyright 2018 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
+# pylint:disable=too-many-lines
 
 """Classes for working with microVMs.
 
@@ -9,8 +10,6 @@ destroy microvms.
 - Use the Firecracker Open API spec to populate Microvm API resource URLs.
 """
 
-# pylint:disable=too-many-lines
-
 import json
 import logging
 import os
@@ -18,6 +17,8 @@ import re
 import select
 import shutil
 import signal
+import socket
+import stat
 import time
 import uuid
 from collections import namedtuple
@@ -28,11 +29,12 @@ from pathlib import Path
 from typing import Optional
 
 import psutil
-from tenacity import Retrying, retry, stop_after_attempt, wait_fixed
+from tenacity import Retrying, retry, stop_after_attempt, stop_after_delay, wait_fixed
 
 import host_tools.cargo_build as build_tools
 import host_tools.network as net_tools
 from framework import utils
+from framework.artifacts import GuestKernel
 from framework.defs import DEFAULT_BINARY_DIR, MAX_API_CALL_DURATION_MS
 from framework.guest import GuestDistro
 from framework.http_api import Api
@@ -41,7 +43,9 @@ from framework.microvm_helpers import MicrovmHelpers
 from framework.properties import global_props
 from framework.utils_cpu_templates import get_cpu_template_name
 from framework.utils_drive import VhostUserBlkBackend, VhostUserBlkBackendType
+from framework.utils_hugepages import HugePagesConfig
 from framework.utils_uffd import spawn_pf_handler, uffd_handler
+from framework.vm_backend import VmBackend
 from host_tools.fcmetrics import FCMetricsMonitor
 from host_tools.memory import MemoryMonitor
 
@@ -80,7 +84,11 @@ class SnapshotType(Enum):
 
 
 def hardlink_or_copy(src, dst):
-    """If src and dst are in the same device, hardlink. Otherwise, copy."""
+    """If src is a block device, create a read-only device node for it. If src
+    and dst are in the same device, hardlink. Otherwise, copy."""
+    if src.is_block_device():
+        os.mknod(dst, mode=stat.S_IFBLK | 0o444, device=src.stat().st_rdev)
+        return
     dst.touch(exist_ok=False)
     if dst.stat().st_dev == src.stat().st_dev:
         dst.unlink()
@@ -184,13 +192,6 @@ class Snapshot:
         self.vmstate.unlink()
 
 
-class HugePagesConfig(str, Enum):
-    """Enum describing the huge pages configurations supported Firecracker"""
-
-    NONE = "None"
-    HUGETLBFS_2MB = "2M"
-
-
 # pylint: disable=R0904
 class Microvm:
     """Class to represent a Firecracker microvm.
@@ -208,6 +209,7 @@ class Microvm:
         fc_binary_path: Path,
         jailer_binary_path: Path,
         netns: net_tools.NetNs,
+        backend: VmBackend,
         monitor_memory: bool = True,
         jailer_kwargs: Optional[dict] = None,
         numa_node=None,
@@ -218,9 +220,12 @@ class Microvm:
         # pylint: disable=too-many-statements
         # Unique identifier for this machine.
         assert microvm_id is not None
+        assert backend is not None
         self._microvm_id = microvm_id
 
-        self.kernel_file = None
+        self.guest_kernel = None
+        # Optional concrete image override; set before basic_config().
+        self.boot_image = None
         self.rootfs_file = None
         self.distro = None
         self.ssh_key = None
@@ -243,6 +248,8 @@ class Microvm:
             new_pid_ns=True,
             **jailer_kwargs,
         )
+        self.netns.tap_uid = self.jailer.uid
+        self.netns.tap_gid = self.jailer.gid
 
         self.pci_enabled = pci
         if pci:
@@ -253,7 +260,7 @@ class Microvm:
 
         self._screen_pid = None
 
-        self.time_api_requests = global_props.host_linux_version != "6.1"
+        self.time_api_requests = True
         # disable the HTTP API timings as they cause a lot of false positives
         if int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", 1)) > 1:
             self.time_api_requests = False
@@ -270,14 +277,24 @@ class Microvm:
         self.metrics_file = None
         self._spawned = False
         self._killed = False
+        self._dumping_debug_information = False
+
+        # The spawn/basic_config/start verbs delegate to the configured backend.
+        self.backend = backend
+        # Enclave CPU allocation, populated by basic_config() and consumed in
+        # start(). Unused on KVM.
+        self.enclave_cpu_ids = None
 
         # device dictionaries
         self.iface = {}
         self.disks = {}
         self.disks_vhost_user = {}
+        self.huge_pages = HugePagesConfig.NONE
         self.vcpus_count = None
         self.mem_size_bytes = None
         self.cpu_template_name = "None"
+        # Set by start(); None until the VM is started with a net iface.
+        self.time_to_ssh_up_us = None
         # The given custom CPU template will be set in basic_config() but could
         # be overwritten via set_cpu_template().
         self.custom_cpu_template = custom_cpu_template
@@ -299,14 +316,14 @@ class Microvm:
     def __repr__(self):
         return f"<Microvm id={self.id}>"
 
-    def mark_killed(self):
+    def mark_killed(self, timeout=10.0):
         """
         Marks this `Microvm` as killed, meaning test tear down should not try to kill it
 
         raises an exception if the Firecracker process managing this VM is not actually dead
         """
         if self.firecracker_pid is not None:
-            utils.wait_process_termination(self.firecracker_pid)
+            utils.wait_process_termination(self.firecracker_pid, timeout=timeout)
 
         self._killed = True
 
@@ -328,14 +345,26 @@ class Microvm:
         # We start with vhost-user backends,
         # because if we stop Firecracker first, the backend will want
         # to exit as well and this will cause a race condition.
-        for backend in self.disks_vhost_user.values():
-            backend.kill()
+        backend_errors = []
+        for drive_id, backend in self.disks_vhost_user.items():
+            rc = backend.kill()
+            if rc not in (None, 0):
+                backend_errors.append(
+                    f"vhost-user backend {drive_id} exited with {rc}. "
+                    f"Its log:\n{backend.log_data}"
+                )
         self.disks_vhost_user.clear()
 
         assert (
             "Shutting down VM after intercepting signal" not in self.log_data
             or might_be_dead
         ), self.log_data
+
+        # Exiting closes the TAPs one by one and each close takes the RTNL
+        # mutex, so when the host is busy tearing down other network
+        # namespaces (e.g. containers) the exit can take seconds. With eight
+        # test containers on one host, exits of up to 12.4 s were measured.
+        kill_timeout = 30.0 + 2.0 * len(self.iface)
 
         # Kill Firecracker and the screen wrapper independently so that one
         # already being dead (ProcessLookupError) doesn't leak the other.
@@ -344,6 +373,11 @@ class Microvm:
                 continue
             try:
                 os.kill(pid_to_kill, signal.SIGKILL)
+                try:
+                    utils.wait_process_termination(pid_to_kill, kill_timeout)
+                except TimeoutError:
+                    utils.dump_proc_state(pid_to_kill)
+                    raise
             except ProcessLookupError:
                 pass
             except OSError:
@@ -356,37 +390,32 @@ class Microvm:
                     self._dump_debug_information(msg)
                     raise
 
-        if self._spawned and self.firecracker_pid:
-            try:
-                utils.wait_process_termination(self.firecracker_pid)
-            except TimeoutError:
-                utils.dump_proc_state(self.firecracker_pid)
-                raise
-
         # if microvm was spawned then check if it gets killed
         if self._spawned:
             # The following logic guards us against the case where `firecracker_pid` for some
             # reason is the wrong PID, e.g. this is a regression test for
             # https://github.com/firecracker-microvm/firecracker/pull/4442/commits/d63eb7a65ffaaae0409d15ed55d99ecbd29bc572
+            # Note: we have to retry a bit because /proc might show killed processes for a brief amount of time.
+            for attempt in Retrying(
+                wait=wait_fixed(0.01), stop=stop_after_delay(1.0), reraise=True
+            ):
+                with attempt:
+                    # filter ps results for the jailer's unique id
+                    _, stdout, _ = utils.check_output(
+                        "ps ax --no-headers -o pid,cmd -ww"
+                    )
 
-            # filter ps results for the jailer's unique id
-            _, stdout, stderr = utils.run_cmd(
-                f"ps ax -o pid,cmd -ww | grep {self.jailer.jailer_id}"
-            )
+                    offenders = []
+                    for proc in stdout.splitlines():
+                        _, cmd = proc.lower().split(maxsplit=1)
+                        if self.jailer.jailer_id in cmd and "firecracker" in cmd:
+                            offenders.append(proc)
 
-            assert not stderr, f"error querying processes using `ps`: {stderr}"
-
-            offenders = []
-            for proc in stdout.splitlines():
-                _, cmd = proc.lower().split(maxsplit=1)
-                if "firecracker" in proc and not cmd.startswith("screen"):
-                    offenders.append(proc)
-
-            # make sure firecracker was killed
-            assert not offenders, (
-                f"Firecracker reported its pid {self.firecracker_pid}, which was killed, but there still exist processes using the supposedly dead Firecracker's jailer_id: \n"
-                + "\n".join(offenders)
-            )
+                    # make sure firecracker was killed
+                    assert not offenders, (
+                        f"Firecracker reported its pid {self.firecracker_pid}, which was killed, but there still exist processes using the supposedly dead Firecracker's jailer_id: \n"
+                        + "\n".join(offenders)
+                    )
 
         if self.uffd_handler and self.uffd_handler.is_running():
             self.uffd_handler.kill()
@@ -397,6 +426,9 @@ class Microvm:
         # Mark the microVM as not spawned, so we avoid trying to kill twice.
         self._spawned = False
         self._killed = True
+
+        # Firecracker is dead by now, so failing here cannot leak it.
+        assert might_be_dead or not backend_errors, "\n".join(backend_errors)
 
         if self.time_api_requests:
             self._validate_api_response_times()
@@ -448,7 +480,12 @@ class Microvm:
                         "Got API call duration log entry before request entry"
                     )
 
-                if current_call.url not in ["/snapshot/create", "/snapshot/load"]:
+                # Passthrough device hot-plug and forced hot-unplug reset the device and
+                # (un)pin the guest memory, which can take over a second.
+                if current_call.url not in [
+                    "/snapshot/create",
+                    "/snapshot/load",
+                ] and not current_call.url.startswith("/device-passthrough"):
                     exec_time = float(match.group("execution_time")) / 1000.0
 
                     assert (
@@ -519,23 +556,32 @@ class Microvm:
             "instance": global_props.instance,
             "cpu_model": global_props.cpu_model,
             "host_kernel": f"linux-{global_props.host_linux_version}",
-            "guest_kernel": self.kernel_file.stem[2:],
+            "guest_kernel": self.guest_kernel.metric_id,
             "rootfs": self.rootfs_file.name,
             "vcpus": str(self.vcpus_count),
             "guest_memory": f"{self.mem_size_bytes / (1024 * 1024)}MB",
             "pci": f"{self.pci_enabled}",
+            "backend": str(self.backend),
         }
 
     @property
-    def guest_kernel_version(self):
-        """Get the guest kernel version from the filename
+    def kernel_file(self):
+        """Concrete boot image this VM boots.
 
-        It won't work if the file name does not like name-X.Y.Z
+        Uses `boot_image` when explicitly selected; otherwise the backend
+        derives the image from the logical `guest_kernel`: KVM boots the
+        vmlinux, the enclave backend the EFI image.
         """
-        splits = self.kernel_file.name.split("-")
-        if len(splits) < 2:
+        if self.boot_image is not None:
+            return Path(self.boot_image)
+        if self.guest_kernel is None:
             return None
-        return tuple(int(x) for x in splits[1].split("."))
+        return Path(self.backend.kernel_image_for(self.guest_kernel))
+
+    @property
+    def guest_kernel_version(self):
+        """Return the logical guest kernel version, independent of boot image."""
+        return tuple(int(part) for part in self.guest_kernel.version.split("."))
 
     def get_metrics(self):
         """Return iterator to metric data points written by FC"""
@@ -589,7 +635,11 @@ class Microvm:
         return None
 
     def pin_vmm(self, cpu_id: int) -> bool:
-        """Pin the firecracker process VMM thread to a cpu list."""
+        """Pin the firecracker process VMM thread to a cpu list.
+
+        Return True if the VMM thread was found and pinned, False if there is no
+        firecracker process or no thread named "firecracker".
+        """
         if self.firecracker_pid:
             for thread_name, thread_pids in utils.get_threads(
                 self.firecracker_pid
@@ -598,7 +648,7 @@ class Microvm:
                 if thread_name.startswith("firecracker"):
                     for pid in thread_pids:
                         utils.set_cpu_affinity(pid, [cpu_id])
-                return True
+                    return True
         return False
 
     def pin_vcpu(self, vcpu_id: int, cpu_id: int):
@@ -617,27 +667,41 @@ class Microvm:
             return True
         return False
 
-    def pin_threads(self, first_cpu):
-        """
-        Pins all microvm threads (VMM, API and vCPUs) to consecutive physical cpu core, starting with "first_cpu"
+    def pin_block_workers(self, drive_id: str, first_cpu: int) -> int:
+        """Pin the worker threads of a threaded virtio-block drive to consecutive cores,
+        one per queue in queue order, starting with "first_cpu".
 
         Return next "free" cpu core.
         """
-        for vcpu, pcpu in enumerate(range(first_cpu, first_cpu + self.vcpus_count)):
-            assert self.pin_vcpu(
-                vcpu, pcpu
-            ), f"Failed to pin fc_vcpu {vcpu} thread to core {pcpu}."
-        # The cores first_cpu,...,first_cpu + self.vcpus_count - 1 are assigned to the individual vCPU threads,
-        # So the remaining two threads (VMM and API) get first_cpu + self.vcpus_count
-        # and first_cpu + self.vcpus_count + 1
-        assert self.pin_vmm(
-            first_cpu + self.vcpus_count
-        ), "Failed to pin firecracker thread."
-        assert self.pin_api(
-            first_cpu + self.vcpus_count + 1
-        ), "Failed to pin fc_api thread."
+        workers = {}
+        for thread_name, thread_pids in utils.get_threads(self.firecracker_pid).items():
+            match = re.fullmatch(rf"fc_q(\d+)_{re.escape(drive_id)}", thread_name)
+            if match:
+                workers[int(match.group(1))] = thread_pids
+        for cpu, queue in enumerate(sorted(workers), start=first_cpu):
+            for pid in workers[queue]:
+                utils.set_cpu_affinity(pid, [cpu])
+        return first_cpu + len(workers)
 
-        return first_cpu + self.vcpus_count + 2
+    def pin_threads(self, first_cpu):
+        """
+        Pins parent Firecracker threads (VMM, API and KVM vCPUs) to consecutive physical cpu core, starting with "first_cpu"
+
+        Return next "free" cpu core.
+        """
+        next_cpu = first_cpu
+        if self.backend.has_parent_vcpu_threads:
+            for vcpu, pcpu in enumerate(range(first_cpu, first_cpu + self.vcpus_count)):
+                assert self.pin_vcpu(
+                    vcpu, pcpu
+                ), f"Failed to pin fc_vcpu {vcpu} thread to core {pcpu}."
+            next_cpu = first_cpu + self.vcpus_count
+
+        # The cores first_cpu,...,next_cpu - 1 are assigned to individual vCPU threads when the backend exposes them.
+        # So the remaining two threads (VMM and API) get next_cpu and next_cpu + 1.
+        assert self.pin_vmm(next_cpu), "Failed to pin firecracker thread."
+        assert self.pin_api(next_cpu + 1), "Failed to pin fc_api thread."
+        return next_cpu + 2
 
     def add_pre_cmd(self, pre_cmd):
         """Prepends commands to the command line to launch the microVM
@@ -656,10 +720,26 @@ class Microvm:
         metrics_path="fc.ndjson",
         emit_metrics: bool = False,
         validate_api: bool = True,
+        expect_failure: bool = False,
     ):
-        """Start a microVM as a daemon or in a screen session."""
+        """Start a microVM as a daemon or in a screen session.
+
+        Set `expect_failure` when Firecracker is meant to exit during startup:
+        no readiness check is then performed, and it is up to the caller to
+        assert on the failure.
+
+        Spawning is backend-agnostic apart from the API timing policy declared by
+        ``backend.enforces_api_timing``. A KVM VM and a Nitro Enclave start the
+        same parent process; an enclave diverges later, in ``start``.
+        """
         # pylint: disable=subprocess-run-check
         # pylint: disable=too-many-branches
+        # Firecracker matches `--level` case-insensitively, so normalise the
+        # value to the one spelling the comparisons below are written against.
+        log_level = log_level.capitalize()
+        if not self.backend.enforces_api_timing:
+            self.time_api_requests = False
+
         self.jailer.setup()
         self.api = Api(
             self.jailer.api_socket_path(),
@@ -740,13 +820,16 @@ class Microvm:
         if emit_metrics:
             self.monitors.append(FCMetricsMonitor(self))
 
+        if expect_failure:
+            # Firecracker is meant to exit during startup, so there is no API to
+            # wait for. The caller asserts on how it failed.
+            return
+
         # Ensure Firecracker is in as good a state as possible wrts guest
         # responsiveness / API availability.
         # If we are using a config file and it has a network device specified,
         # use SSH to wait until guest userspace is available. If we are
-        # using the API, wait until the log message indicating the API server
-        # has finished initializing is printed (if logging is enabled), or
-        # until the API socket file has been created.
+        # using the API, wait until the API socket accepts connections.
         # If none of these apply, do a last ditch effort to make sure the
         # Firecracker process itself at least came up by checking
         # for the startup log message. Otherwise, you're on your own kid.
@@ -754,10 +837,7 @@ class Microvm:
             assert not serial_out_path
             self.wait_for_ssh_up()
         elif "no-api" not in self.jailer.extra_args:
-            if self.log_file and log_level in ("Trace", "Debug", "Info"):
-                self.check_log_message("API server started.")
-            else:
-                self._wait_for_api_socket()
+            self._wait_for_api_socket()
 
             if serial_out_path is not None:
                 self.api.serial.put(serial_out_path=serial_out_path)
@@ -765,21 +845,15 @@ class Microvm:
             assert not serial_out_path
             self.check_log_message("Running Firecracker")
 
-    @retry(wait=wait_fixed(0.2), stop=stop_after_attempt(5), reraise=True)
+    @retry(wait=wait_fixed(0.01), stop=stop_after_delay(3.0), reraise=True)
     def _wait_for_api_socket(self):
-        """Wait until the API socket and chroot folder are available."""
+        """Wait until the API socket accepts connections."""
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.connect(str(self.jailer.api_socket_path()))
 
-        # We expect the jailer to start within 80 ms. However, we wait for
-        # 1 sec since we are rechecking the existence of the socket 5 times
-        # and leave 0.2 delay between them.
-        os.stat(self.jailer.api_socket_path())
-
-    @retry(wait=wait_fixed(0.2), stop=stop_after_attempt(5), reraise=True)
     def check_log_message(self, message):
         """Wait until `message` appears in logging output."""
-        assert (
-            message in self.log_data
-        ), f'Message ("{message}") not found in log data ("{self.log_data}").'
+        self.check_any_log_message([message])
 
     @retry(wait=wait_fixed(0.2), stop=stop_after_attempt(5), reraise=True)
     def get_exit_code(self):
@@ -793,14 +867,18 @@ class Microvm:
             return exit_code
         raise AssertionError(f"unable to find exit code from the log: {self.log_data}")
 
-    @retry(wait=wait_fixed(0.2), stop=stop_after_attempt(5), reraise=True)
+    # Firecracker typically prints these within a few milliseconds of being
+    # spawned, so poll frequently: a coarse fixed delay here adds directly to
+    # the wall time of every test that boots a VM. Keep the total budget at
+    # ~1 second.
+    @retry(wait=wait_fixed(0.01), stop=stop_after_delay(1.0), reraise=True)
     def check_any_log_message(self, messages):
         """Wait until any message in `messages` appears in logging output."""
         for message in messages:
             if message in self.log_data:
                 return
         raise AssertionError(
-            f"`{messages}` were not found in this log: {self.log_data}"
+            f"None of {messages} was found in this log: {self.log_data}"
         )
 
     def serial_input(self, input_string):
@@ -808,87 +886,9 @@ class Microvm:
         input_cmd = f'screen -S {self.screen_session} -p 0 -X stuff "{input_string}"'
         return utils.check_output(input_cmd)
 
-    def basic_config(
-        self,
-        vcpu_count: int = 2,
-        smt: bool = None,
-        mem_size_mib: int = 256,
-        add_root_device: bool = True,
-        boot_args: str = None,
-        use_initrd: bool = False,
-        track_dirty_pages: bool = False,
-        huge_pages: HugePagesConfig = None,
-        rootfs_io_engine=None,
-        cpu_template: Optional[str] = None,
-        enable_entropy_device=False,
-    ):
-        """Shortcut for quickly configuring a microVM.
-
-        It handles:
-        - CPU and memory.
-        - Kernel image (will load the one in the microVM allocated path).
-        - Root File System (will use the one in the microVM allocated path).
-        - Does not start the microvm.
-
-        The function checks the response status code and asserts that
-        the response is within the interval [200, 300).
-
-        If boot_args is None, the default boot_args used in tests is
-            reboot=k panic=1 nomodule swiotlb=noforce console=ttyS0 [pci=off]
-        which differs from Firecracker's default only in the enabling of the serial console.
-        Reference: file:../../src/vmm/src/vmm_config/boot_source.rs::DEFAULT_KERNEL_CMDLINE
-        """
-        self.api.machine_config.put(
-            vcpu_count=vcpu_count,
-            smt=smt,
-            mem_size_mib=mem_size_mib,
-            track_dirty_pages=track_dirty_pages,
-            huge_pages=huge_pages,
-        )
-        self.vcpus_count = vcpu_count
-        self.mem_size_bytes = mem_size_mib * 2**20
-
-        if self.custom_cpu_template is not None:
-            self.set_cpu_template(self.custom_cpu_template)
-
-        if cpu_template is not None:
-            self.set_cpu_template(cpu_template)
-
-        if self.memory_monitor:
-            self.memory_monitor.start()
-
-        if boot_args is not None:
-            self.boot_args = boot_args
-        else:
-            self.boot_args = "reboot=k panic=1 nomodule swiotlb=noforce console=ttyS0 cryptomgr.notests"
-            if not self.pci_enabled:
-                self.boot_args += " pci=off"
-        boot_source_args = {
-            "kernel_image_path": self.create_jailed_resource(self.kernel_file),
-            "boot_args": self.boot_args,
-        }
-
-        if use_initrd and self.initrd_file is not None:
-            boot_source_args.update(
-                initrd_path=self.create_jailed_resource(self.initrd_file)
-            )
-
-        self.api.boot.put(**boot_source_args)
-
-        if add_root_device and self.rootfs_file is not None:
-            read_only = self.rootfs_file.suffix == ".squashfs"
-
-            # Add the root file system
-            self.add_drive(
-                drive_id="rootfs",
-                path_on_host=self.rootfs_file,
-                is_root_device=True,
-                is_read_only=read_only,
-                io_engine=rootfs_io_engine,
-            )
-
-        if enable_entropy_device:
-            self.enable_entropy_device()
+    def basic_config(self, *args, **kwargs):
+        """Configure the microVM, delegating to the configured backend."""
+        return self.backend.basic_config(self, *args, **kwargs)
 
     def set_cpu_template(self, cpu_template):
         """Set guest CPU template."""
@@ -908,9 +908,15 @@ class Microvm:
         path_on_host,
         is_root_device=False,
         is_read_only=False,
+        discard=None,
         partuuid=None,
         cache_type=None,
         io_engine=None,
+        topology=None,
+        blk_size=None,
+        num_queues=None,
+        image_format=None,
+        **kwargs,
     ):
         """Add a block device."""
 
@@ -920,9 +926,15 @@ class Microvm:
             path_on_host=path_on_jail,
             is_root_device=is_root_device,
             is_read_only=is_read_only,
+            discard=discard,
             partuuid=partuuid,
             cache_type=cache_type,
             io_engine=io_engine,
+            topology=topology,
+            blk_size=blk_size,
+            num_queues=num_queues,
+            image_format=image_format,
+            **kwargs,
         )
         self.disks[drive_id] = path_on_host
 
@@ -949,11 +961,11 @@ class Microvm:
             backend_type, path_on_host, self.chroot(), drive_id, is_read_only
         )
 
-        socket = backend.spawn(self.jailer.uid, self.jailer.gid)
+        socket_path = backend.spawn(self.jailer.uid, self.jailer.gid)
 
         self.api.drive.put(
             drive_id=drive_id,
-            socket=socket,
+            socket=socket_path,
             partuuid=partuuid,
             is_root_device=is_root_device,
             cache_type=cache_type,
@@ -996,6 +1008,11 @@ class Microvm:
 
         return iface
 
+    def add_passthrough_device(self, dev_id, sbdf):
+        """Pass the host PCI device `sbdf`, bound to vfio-pci, through to the guest"""
+        self.jailer.add_vfio_device(sbdf)
+        self.api.device_passthrough.put(id=dev_id, sbdf=sbdf)
+
     def add_pmem(
         self,
         pmem_id,
@@ -1014,14 +1031,12 @@ class Microvm:
         )
         self.disks[pmem_id] = path_on_host
 
-    def start(self):
-        """Start the microvm.
-
-        This function validates that the microvm boot succeeds.
-        """
-        # Check that the VM has not started yet
+    def start(self, *args, **kwargs):
+        """Prepare and start the microVM."""
         assert self.state == "Not started"
 
+        self.backend.prepare_start(self, *args, **kwargs)
+        started_at = time.perf_counter()
         self.api.actions.put(action_type="InstanceStart")
 
         # Check that the VM has started
@@ -1029,6 +1044,27 @@ class Microvm:
 
         if self.iface:
             self.wait_for_ssh_up()
+            # Covers guest boot plus sshd coming up, so it is only comparable
+            # against itself - but it is the only boot signal enclaves have.
+            self.time_to_ssh_up_us = int((time.perf_counter() - started_at) * 1_000_000)
+
+    def spawn_mem_backend(self, handler_name: str = "on_demand") -> dict:
+        """Start an example UFFD handler as a memory backend for a boot.
+
+        Returns the `mem_backend` object to pass to `PUT /machine-config`. The
+        handler receives only the guest memory memfd during boot (there are no
+        page faults to serve) and holds on to it.
+        """
+        assert self.uffd_handler is None
+        self.uffd_handler = spawn_pf_handler(
+            self,
+            uffd_handler(handler_name, binary_dir=self.fc_binary_path.parent),
+            None,
+        )
+        return {
+            "backend_type": "SharedMemfd",
+            "backend_path": str(self.uffd_handler.socket_path),
+        }
 
     def pause(self):
         """Pauses the microVM"""
@@ -1044,6 +1080,7 @@ class Microvm:
         *,
         mem_path: str = "mem",
         vmstate_path="vmstate",
+        sync_snapshot_files: Optional[bool] = None,
     ):
         """Create a Snapshot object from a microvm.
 
@@ -1051,6 +1088,9 @@ class Microvm:
         relative to the Microvm's chroot.
 
         It pauses the microvm before taking the snapshot.
+
+        If ``sync_snapshot_files`` is left as ``None`` the field is omitted from the
+        request, exercising the API default. Otherwise it is sent explicitly.
         """
         self.pause()
         # Notify monitor that snapshot is being created
@@ -1060,6 +1100,7 @@ class Microvm:
             mem_file_path=str(mem_path),
             snapshot_path=str(vmstate_path),
             snapshot_type=snapshot_type.api_type,
+            sync_snapshot_files=sync_snapshot_files,
         )
         root = Path(self.chroot())
         return Snapshot(
@@ -1070,9 +1111,11 @@ class Microvm:
             ssh_key=self.ssh_key,
             snapshot_type=snapshot_type,
             meta={
-                "kernel_file": str(self.kernel_file),
+                # Restore needs kernel identity, not the image used for boot.
+                "kernel_file": str(self.guest_kernel.vmlinux),
                 "rootfs_file": str(self.rootfs_file) if self.rootfs_file else None,
                 "vcpus_count": self.vcpus_count,
+                "pci_enabled": self.pci_enabled,
             },
         )
 
@@ -1096,12 +1139,30 @@ class Microvm:
         vsock_override: str = None,
         clock_realtime: bool = False,
         *,
+        drive_overrides: Optional[dict] = None,
+        pmem_overrides: Optional[dict] = None,
+        huge_pages: Optional[HugePagesConfig] = None,
         uffd_handler_name: str = None,
+        mem_backend: bool = False,
     ):
-        """Restore a snapshot"""
+        """Restore a snapshot
+
+        `drive_overrides` and `pmem_overrides` map drive and pmem device IDs to
+        the host paths of the files that back them instead of the files recorded
+        in the snapshot.
+
+        With `uffd_handler_name`, guest memory is populated by that example
+        handler through UFFD. With `mem_backend` as well, the restore uses
+        `backend_type: SharedMemfd`: the handler additionally receives the
+        guest memory memfd.
+        """
+        self.backend.require_restore_support()
 
         jailed_snapshot = snapshot.copy_to_chroot(Path(self.chroot()))
 
+        backend_type = "SharedMemfd" if mem_backend else "Uffd"
+        if mem_backend:
+            assert uffd_handler_name, "a memory backend needs a handler"
         if uffd_handler_name:
             self.uffd_handler = spawn_pf_handler(
                 self,
@@ -1112,29 +1173,41 @@ class Microvm:
         jailed_mem = Path("/") / jailed_snapshot.mem.name
         jailed_vmstate = Path("/") / jailed_snapshot.vmstate.name
 
-        snapshot_disks = [v for k, v in jailed_snapshot.disks.items()]
-        assert len(snapshot_disks) > 0, "Snapshot requires at least one disk."
-        jailed_disks = []
-        for disk in snapshot_disks:
-            jailed_disks.append(self.create_jailed_resource(disk))
-        self.disks = jailed_snapshot.disks
+        # Jail overridden disks only from their new paths, so that the restored
+        # microVM cannot fall back on the paths recorded in the snapshot.
+        drive_overrides = drive_overrides or {}
+        pmem_overrides = pmem_overrides or {}
+        self.disks = jailed_snapshot.disks | drive_overrides | pmem_overrides
+        assert len(self.disks) > 0, "Snapshot requires at least one disk."
+        jailed_disks = {
+            disk_id: self.create_jailed_resource(path)
+            for disk_id, path in self.disks.items()
+        }
         self.ssh_key = jailed_snapshot.ssh_key
 
         # Create network interfaces.
         for iface in jailed_snapshot.net_ifaces:
             self.add_net_iface(iface, api=False)
 
-        mem_backend = {"backend_type": "File", "backend_path": str(jailed_mem)}
+        mem_backend_config = {"backend_type": "File", "backend_path": str(jailed_mem)}
         if self.uffd_handler is not None:
-            mem_backend = {
-                "backend_type": "Uffd",
+            mem_backend_config = {
+                "backend_type": backend_type,
                 "backend_path": str(self.uffd_handler.socket_path),
             }
 
         for key, value in jailed_snapshot.meta.items():
+            if key == "kernel_file":
+                # Recover the logical kernel identity saved in snapshot metadata.
+                try:
+                    self.guest_kernel = GuestKernel.from_vmlinux(Path(value))
+                except ValueError as exc:
+                    raise ValueError(
+                        f"snapshot {snapshot.vmstate.parent} records guest kernel "
+                        f"{value!r}, which is not a recognised artifact"
+                    ) from exc
+                continue
             setattr(self, key, value)
-        # Adjust things just in case
-        self.kernel_file = Path(self.kernel_file)
         if self.rootfs_file:
             self.rootfs_file = Path(self.rootfs_file)
             self.distro = GuestDistro.from_rootfs(self.rootfs_file)
@@ -1157,20 +1230,40 @@ class Microvm:
         if vsock_override is not None:
             optional_kwargs["vsock_override"] = {"uds_path": vsock_override}
 
+        if drive_overrides:
+            optional_kwargs["drive_overrides"] = [
+                {"drive_id": drive_id, "path_on_host": jailed_disks[drive_id]}
+                for drive_id in drive_overrides
+            ]
+
+        if pmem_overrides:
+            optional_kwargs["pmem_overrides"] = [
+                {"id": pmem_id, "path_on_host": jailed_disks[pmem_id]}
+                for pmem_id in pmem_overrides
+            ]
+
         if clock_realtime:
             optional_kwargs["clock_realtime"] = clock_realtime
 
+        if huge_pages is not None:
+            optional_kwargs["huge_pages"] = huge_pages
+
         self.api.snapshot_load.put(
-            mem_backend=mem_backend,
+            mem_backend=mem_backend_config,
             snapshot_path=str(jailed_vmstate),
             enable_diff_snapshots=jailed_snapshot.snapshot_type.needs_dirty_page_tracking,
             resume_vm=resume,
             **optional_kwargs,
         )
 
+        if huge_pages is not None:
+            self.huge_pages = huge_pages
+
+        response = self.api.machine_config.get()
+        self.mem_size_bytes = int(response.json()["mem_size_mib"]) * 2**20
+        self.vcpus_count = response.json()["vcpu_count"]
+
         if self.memory_monitor:
-            response = self.api.machine_config.get()
-            self.mem_size_bytes = int(response.json()["mem_size_mib"]) * 2**20
             # Notify monitor that this is a restored VM
             self.memory_monitor.set_threshold_for_restored_vm()
             self.memory_monitor.start()
@@ -1214,16 +1307,7 @@ class Microvm:
     @property
     def thread_backtraces(self):
         """Return backtraces of all threads"""
-        backtraces = []
-        for thread_name, thread_pids in utils.get_threads(self.firecracker_pid).items():
-            for pid in thread_pids:
-                try:
-                    stack = Path(f"/proc/{pid}/stack").read_text("UTF-8")
-                except FileNotFoundError:
-                    continue  # process might've gone away between get_threads() call and here
-
-                backtraces.append(f"{thread_name} ({pid=}):\n{stack}")
-        return "\n".join(backtraces)
+        return utils.thread_backtraces(self.firecracker_pid)
 
     def _dump_debug_information(self, what: str):
         """
@@ -1231,12 +1315,60 @@ class Microvm:
 
         Used for example when running a command inside the guest via `SSHConnection.check_output` fails.
         """
+        # This runs from the SSH error hook, and it issues SSH commands of its
+        # own, which reach the same hook when they fail.
+        if self._dumping_debug_information:
+            return
+        self._dumping_debug_information = True
+        try:
+            self._dump_debug_information_inner(what)
+        finally:
+            self._dumping_debug_information = False
+
+    def _dump_debug_information_inner(self, what: str):
         LOG.error(what)
         LOG.error("Firecracker logs:\n%s", self.log_data)
         if self.uffd_handler:
             LOG.error("Uffd logs:\n%s", self.uffd_handler.log_data)
         if not self._killed:
             LOG.error("Thread backtraces:\n%s", self.thread_backtraces)
+        # A vhost-user drive serves its queues from a separate process, so a
+        # request the guest is still waiting for is only visible there.
+        for drive_id, backend in self.disks_vhost_user.items():
+            LOG.error("vhost-user backend %s logs:\n%s", drive_id, backend.log_data)
+            LOG.error(
+                "vhost-user backend %s thread backtraces:\n%s",
+                drive_id,
+                backend.thread_backtraces,
+            )
+        LOG.error("Guest blocked tasks:\n%s", self._guest_blocked_tasks())
+
+    def _guest_blocked_tasks(self):
+        """Only for `_dump_debug_information`, whose guard stops the SSH error
+        hook that a failed query triggers."""
+        # A new connection would sit through SSHConnection's retry loop, ~60s
+        # against a guest that does not answer.
+        if not self._connections:
+            return "no SSH connection was ever established"
+        # A guest that cannot run would only make the query wait out its
+        # timeout.
+        try:
+            state = self.state
+        except Exception as exc:  # pylint: disable=broad-except
+            return f"Firecracker did not answer: {exc}"
+        if state == "Paused":
+            return "microVM is paused"
+        # A guest waiting on a request that never completed is in
+        # uninterruptible sleep, and sysrq-w prints the stack of every task in
+        # that state. The guest's log keeps every earlier report, and only the
+        # newest belongs to this failure.
+        cmd = "echo w > /proc/sysrq-trigger && dmesg | tac | sed '/sysrq: Show Blocked State/q' | tac"
+        try:
+            return self._connections[0].check_output(cmd, timeout=5).stdout
+        except Exception as exc:  # pylint: disable=broad-except
+            # A guest that cannot answer is worth recording too, and raising
+            # here would replace the original failure.
+            return f"unavailable: {exc}"
 
     def wait_for_ssh_up(self):
         """Wait for guest running inside the microVM to come up and respond."""
@@ -1275,9 +1407,11 @@ class Microvm:
 class MicroVMFactory:
     """MicroVM factory"""
 
-    def __init__(self, binary_path: Path, **kwargs):
+    def __init__(self, binary_path: Path, backend: VmBackend, **kwargs):
+        assert backend is not None
         self.vms = []
         self.binary_path = binary_path
+        self.backend = backend
         self.netns_factory = kwargs.pop("netns_factory", net_tools.NetNs)
         self.kwargs = kwargs
 
@@ -1294,10 +1428,11 @@ class MicroVMFactory:
         """The path to the jailer binary using which this factory will build VMs"""
         return self.binary_path / "jailer"
 
-    def build(self, kernel=None, rootfs=None, **kwargs):
+    def build(self, kernel: GuestKernel = None, rootfs=None, **kwargs):
         """Build a microvm"""
         kwargs = self.kwargs | kwargs
         microvm_id = kwargs.pop("microvm_id", str(uuid.uuid4()))
+        backend = kwargs.pop("backend", self.backend)
         vm = Microvm(
             microvm_id=microvm_id,
             fc_binary_path=kwargs.pop("fc_binary_path", self.fc_binary_path),
@@ -1305,12 +1440,16 @@ class MicroVMFactory:
                 "jailer_binary_path", self.jailer_binary_path
             ),
             netns=kwargs.pop("netns", self.netns_factory(microvm_id)),
+            backend=backend,
             **kwargs,
         )
         vm.netns.setup()
         self.vms.append(vm)
         if kernel is not None:
-            vm.kernel_file = kernel
+            vm.guest_kernel = kernel
+            # Resolve eagerly so an impossible kernel/backend combination
+            # surfaces at build time (normally deselected at collection).
+            backend.kernel_image_for(kernel)
         if rootfs is not None:
             ssh_key = rootfs.with_suffix(".id_rsa")
             # copy only iff not a read-only rootfs
@@ -1324,9 +1463,17 @@ class MicroVMFactory:
         return vm
 
     def build_from_snapshot(
-        self, snapshot: Snapshot, uffd_handler_name=None, clock_realtime=False
+        self,
+        snapshot: Snapshot,
+        uffd_handler_name=None,
+        clock_realtime=False,
+        mem_backend=False,
     ):
-        """Build a microvm from a snapshot"""
+        """Build a microvm from a snapshot
+
+        Backends that cannot restore raise here before anything is spawned.
+        """
+        self.backend.require_restore_support()
         vm = self.build()
         vm.spawn()
         vm.restore_from_snapshot(
@@ -1334,8 +1481,39 @@ class MicroVMFactory:
             resume=True,
             uffd_handler_name=uffd_handler_name,
             clock_realtime=clock_realtime,
+            mem_backend=mem_backend,
         )
         return vm
+
+    def build_booted(
+        self, kernel, rootfs, *, pci=False, backend=None, **basic_config_kwargs
+    ):
+        """Build, spawn, basic_config, add a default net iface, start.
+
+        `backend` defaults to the factory backend.
+        Extra keyword arguments are forwarded to `Microvm.basic_config`.
+        """
+        build_kwargs = {"backend": backend} if backend is not None else {}
+        vm = self.build(kernel, rootfs, pci=pci, **build_kwargs)
+        vm.spawn()
+        vm.basic_config(**basic_config_kwargs)
+        vm.add_net_iface()
+        vm.start()
+        return vm
+
+    def build_restored(self, kernel, rootfs, *, pci=False, **basic_config_kwargs):
+        """build_booted, then snapshot + kill + restore.
+
+        Raises before booting on backends that cannot restore.
+        Extra keyword arguments are forwarded to `Microvm.basic_config`.
+        """
+        self.backend.require_restore_support()
+        booted = self.build_booted(kernel, rootfs, pci=pci, **basic_config_kwargs)
+        snapshot = booted.snapshot_full()
+        booted.kill()
+        restored = self.build_from_snapshot(snapshot)
+        restored.cpu_template_name = booted.cpu_template_name
+        return restored
 
     def build_n_from_snapshot(
         self,
@@ -1350,6 +1528,8 @@ class MicroVMFactory:
         """A generator of `n` microvms restored, either all restored from the same given snapshot
         (incremental=False), or created by taking successive snapshots of restored VMs
         """
+        self.backend.require_restore_support()
+
         last_snapshot = None
         for _ in range(nr_vms):
             microvm = self.build(
@@ -1396,16 +1576,46 @@ class MicroVMFactory:
         current_snapshot.delete()
 
     def kill(self):
-        """Clean up all built VMs"""
-        for vm in self.vms:
-            vm.kill()
-            vm.jailer.cleanup()
+        """Clean up all built VMs.
+
+        Every VM is cleaned up even if a step fails for one of them, and the
+        first failure is raised at the end. A Firecracker process or a chroot
+        that is left behind keeps using /srv, the tmpfs that all workers
+        share, for the rest of the session.
+        """
+        errors = []
+
+        def attempt(step):
+            try:
+                step()
+            except Exception as exc:  # pylint: disable=broad-except
+                errors.append(exc)
+
+        def kill_processes(vm):
+            try:
+                vm.kill()
+            except Exception:  # pylint: disable=broad-except
+                # kill() can fail one of its checks before it has killed the
+                # processes. They keep the files of the chroot allocated even
+                # after it is removed, so kill them without the checks.
+                attempt(lambda: vm.kill(might_be_dead=True))
+                raise
+
+        def remove_chroot(vm):
             chroot_base_with_id = vm.jailer.chroot_base_with_id()
             if len(vm.jailer.jailer_id) > 0 and chroot_base_with_id.exists():
                 shutil.rmtree(chroot_base_with_id)
-            vm.netns.cleanup()
+
+        for vm in self.vms:
+            attempt(lambda vm=vm: kill_processes(vm))
+            attempt(vm.jailer.cleanup)
+            attempt(lambda vm=vm: remove_chroot(vm))
+            attempt(vm.netns.cleanup)
 
         self.vms.clear()
+
+        if errors:
+            raise errors[0]
 
 
 class Serial:
@@ -1425,11 +1635,11 @@ class Serial:
             # serial already opened
             return
 
-        attempt = 0
-        while not Path(self._vm.screen_log).exists() and attempt < 5:
-            time.sleep(0.2)
-            attempt += 1
-
+        for attempt in Retrying(
+            wait=wait_fixed(0.1), stop=stop_after_delay(5.0), reraise=True
+        ):
+            with attempt:
+                assert Path(self._vm.screen_log).exists(), "screen log not created"
         serial_log_fd = os.open(self._vm.screen_log, os.O_RDONLY)
         self._poller = select.poll()
         self._poller.register(serial_log_fd, select.POLLIN | select.POLLHUP)
@@ -1469,3 +1679,23 @@ class Serial:
                 assert False
 
         return rx_str
+
+    def drain_until_idle(self, idle_seconds=1):
+        """Read and discard serial output until the console is idle.
+
+        Returns once no new output has arrived for idle_seconds.
+        Used after snapshot restore to let kernel messages (e.g. crng reseeded)
+        finish before sending input, avoiding the input being swallowed while
+        the kernel holds the console lock.
+        """
+        last_activity = time.time()
+        start = time.time()
+        while True:
+            now = time.time()
+            if (now - start) >= self.RX_TIMEOUT_S:
+                break
+            ch = self.rx_char()
+            if ch:
+                last_activity = now
+            elif now - last_activity >= idle_seconds:
+                break

@@ -6,8 +6,9 @@
 use std::path::PathBuf;
 
 /// For crates that depend on `vmm` we export.
-pub use semver::Version;
 use serde::{Deserialize, Serialize};
+
+use super::machine_config::HugePageConfig;
 
 /// The snapshot type options that are available when
 /// creating a new snapshot.
@@ -24,13 +25,18 @@ pub enum SnapshotType {
 /// resuming from a snapshot:
 /// 1) A file that contains the guest memory to be loaded,
 /// 2) An UDS where a custom page-fault handler process is listening for the UFFD set up by
-///    Firecracker to handle its guest memory page faults.
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+///    Firecracker to handle its guest memory page faults,
+/// 3) Like 2), but guest memory is backed by a memfd which is also handed to the process.
+///    This one is also valid at boot (`machine-config.mem_backend`), without the UFFD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub enum MemBackendType {
     /// Guest memory contents will be loaded from a file.
     File,
     /// Guest memory will be served through UFFD by a separate process.
     Uffd,
+    /// Guest memory is backed by a memfd shared with a separate process. On restore, that
+    /// process also serves page faults through UFFD.
+    SharedMemfd,
 }
 
 /// Stores the configuration that will be used for creating a snapshot.
@@ -45,6 +51,15 @@ pub struct CreateSnapshotParams {
     pub snapshot_path: PathBuf,
     /// Path to the file that will contain the guest memory.
     pub mem_file_path: PathBuf,
+    /// Whether to fsync the snapshot state and guest memory files.
+    /// Activated virtio-block devices are always fsync'd, independently of this.
+    #[serde(default = "default_sync_snapshot_files")]
+    pub sync_snapshot_files: bool,
+}
+
+/// Default value for [CreateSnapshotParams::sync_snapshot_files].
+fn default_sync_snapshot_files() -> bool {
+    true
 }
 
 /// Allows for changing the mapping between tap devices and host devices
@@ -64,6 +79,53 @@ pub struct VsockOverride {
     pub uds_path: String,
 }
 
+/// Allows for changing the backing file of a block device during snapshot restore
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriveOverride {
+    /// The ID of the drive to modify
+    pub drive_id: String,
+    /// The new path of the drive's backing file
+    pub path_on_host: String,
+}
+
+/// Allows for changing the backing file of a pmem device during snapshot restore
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PmemOverride {
+    /// The ID of the pmem device to modify
+    pub id: String,
+    /// The new path of the pmem device's backing file
+    pub path_on_host: String,
+}
+
+/// Selects the huge-page configuration to use when loading a snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub enum SnapshotLoadHugePageConfig {
+    /// Reuse the huge-page configuration serialized in the snapshot.
+    #[default]
+    Snapshot,
+    /// Use the host's default memory-mapping behavior.
+    None,
+    /// Advise the kernel to use transparent huge pages for guest memory.
+    Transparent,
+    /// Back guest memory by 2 MiB hugetlbfs pages.
+    #[serde(rename = "2M")]
+    Hugetlbfs2M,
+}
+
+impl SnapshotLoadHugePageConfig {
+    /// Resolves the configuration against the value serialized in the snapshot.
+    pub fn resolve(self, snapshot: HugePageConfig) -> HugePageConfig {
+        match self {
+            Self::Snapshot => snapshot,
+            Self::None => HugePageConfig::None,
+            Self::Transparent => HugePageConfig::Transparent,
+            Self::Hugetlbfs2M => HugePageConfig::Hugetlbfs2M,
+        }
+    }
+}
+
 /// Stores the configuration that will be used for loading a snapshot.
 #[derive(Debug, PartialEq, Eq)]
 pub struct LoadSnapshotParams {
@@ -81,10 +143,16 @@ pub struct LoadSnapshotParams {
     pub network_overrides: Vec<NetworkOverride>,
     /// When set, the vsock backend UDS path will be overridden
     pub vsock_override: Option<VsockOverride>,
+    /// The block devices whose backing files to override on load.
+    pub drive_overrides: Vec<DriveOverride>,
+    /// The pmem devices whose backing files to override on load.
+    pub pmem_overrides: Vec<PmemOverride>,
     /// [x86_64 only] When set to true, passes `KVM_CLOCK_REALTIME` to `KVM_SET_CLOCK` on restore,
     /// advancing kvmclock by the wall-clock time elapsed since the snapshot was taken. When false
     /// (default), kvmclock resumes from where it was at snapshot time.
     pub clock_realtime: bool,
+    /// Selects the huge-page configuration to use for the restored microVM.
+    pub huge_pages: SnapshotLoadHugePageConfig,
 }
 
 /// Stores the configuration for loading a snapshot that is provided by the user.
@@ -117,13 +185,22 @@ pub struct LoadSnapshotConfig {
     /// Whether or not to override the vsock backend UDS path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vsock_override: Option<VsockOverride>,
+    /// The block devices whose backing files to override on load.
+    #[serde(default)]
+    pub drive_overrides: Vec<DriveOverride>,
+    /// The pmem devices whose backing files to override on load.
+    #[serde(default)]
+    pub pmem_overrides: Vec<PmemOverride>,
     /// [x86_64 only] When set to true, passes `KVM_CLOCK_REALTIME` to `KVM_SET_CLOCK` on restore.
     #[serde(default)]
     pub clock_realtime: bool,
+    /// Selects the huge-page configuration to use for the restored microVM.
+    #[serde(default)]
+    pub huge_pages: SnapshotLoadHugePageConfig,
 }
 
 /// Stores the configuration used for managing snapshot memory.
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemBackendConfig {
     /// Path to the backend used to handle the guest memory.

@@ -22,11 +22,12 @@ speed and flexibility of containers.
 
 The main component of Firecracker is a virtual machine monitor (VMM) that uses
 the Linux Kernel Virtual Machine (KVM) to create and run microVMs. Firecracker
-has a minimalist design. It excludes unnecessary devices and guest-facing
-functionality to reduce the memory footprint and attack surface area of each
-microVM. This improves security, decreases the startup time, and increases
-hardware utilization. Firecracker has also been integrated in container
-runtimes, for example
+can also run a guest as a [Nitro Sandbox](docs/nitro-sandboxes/README.md),
+isolated by the AWS Nitro System instead of KVM. Firecracker has a minimalist
+design. It excludes unnecessary devices and guest-facing functionality to reduce
+the memory footprint and attack surface area of each microVM. This improves
+security, decreases the startup time, and increases hardware utilization.
+Firecracker has also been integrated in container runtimes, for example
 [Kata Containers](https://github.com/kata-containers/kata-containers) and
 [Flintlock](https://github.com/liquidmetal-dev/flintlock).
 
@@ -70,8 +71,9 @@ Firecracker is already running production workloads within AWS, but it's still
 Day 1 on the journey guided by our [mission](CHARTER.md). There's a lot more to
 build and we welcome all contributions.
 
-To contribute to Firecracker, check out the development setup section in the
-[getting started guide](docs/getting-started.md) and then the Firecracker
+To contribute to Firecracker, check out the
+[development machine setup](docs/dev-machine-setup.md) and
+[getting started](docs/getting-started.md) guides and then the Firecracker
 [contribution guidelines](CONTRIBUTING.md).
 
 ## Releases
@@ -93,7 +95,8 @@ Firecracker's overall architecture is described in
 Firecracker consists of a single micro Virtual Machine Manager process that
 exposes an API endpoint to the host once started. The API is
 [specified in OpenAPI format](src/firecracker/swagger/firecracker.yaml). Read
-more about it in the [API docs](docs/api_requests).
+more about it in the [API docs](docs/api_requests), and see the
+[device/API matrix](docs/device-api.md) for which devices each call requires.
 
 The **API endpoint** can be used to:
 
@@ -109,7 +112,7 @@ The **API endpoint** can be used to:
 - Change the backing file for a block device, before or after the guest boots.
 - Configure rate limiters for virtio devices which can limit the bandwidth,
   operations per second, or both.
-- Configure the logging and metric system.
+- Configure the [logging](docs/logger.md) and [metrics](docs/metrics.md) system.
 - `[BETA]` Configure the data tree of the guest-facing metadata service. The
   service is only available to the guest if this resource is configured.
 - Add a [vsock socket](docs/vsock.md) to the microVM.
@@ -118,6 +121,11 @@ The **API endpoint** can be used to:
 - Configure and manage [memory hotplugging](docs/memory-hotplug.md).
 - `[Developer Preview]` [Hot-plug and hot-unplug](docs/device-hotplug.md) virtio
   PCI devices while the VM is running.
+- `[Developer Preview]` [Pass through](docs/device-passthrough.md) host PCI
+  devices to the microVM using VFIO.
+- Run the guest as a [Nitro Sandbox](docs/nitro-sandboxes/README.md) on an EC2
+  instance, isolated by the AWS Nitro System rather than by KVM, with optional
+  attestation.
 - Start the microVM using a given kernel image, root file system, and boot
   arguments.
 - [x86_64 only] Stop the microVM.
@@ -134,23 +142,26 @@ The **API endpoint** can be used to:
 
 We test all combinations of:
 
-| Instance                                    | Host OS & Kernel | Guest Rootfs | Guest Kernel |
-| :------------------------------------------ | :--------------- | :----------- | :----------- |
-| m5n.metal (Intel Cascade Lake)              | al2 linux_5.10   | ubuntu 24.04 | linux_5.10   |
-| m6i.metal (Intel Ice Lake)                  | al2023 linux_6.1 |              | linux_6.1    |
-| m7i.metal-24xl (Intel Sapphire Rapids)      |                  |              |              |
-| m7i.metal-48xl (Intel Sapphire Rapids)      |                  |              |              |
-| **m8i.metal-48xl (Intel Granite Rapids)\*** |                  |              |              |
-| **m8i.metal-96xl (Intel Granite Rapids)\*** |                  |              |              |
-| m6a.metal (AMD Milan)                       |                  |              |              |
-| m7a.metal-48xl (AMD Genoa)                  |                  |              |              |
-| m6g.metal (Graviton 2)                      |                  |              |              |
-| m7g.metal (Graviton 3)                      |                  |              |              |
-| m8g.metal-24xl (Graviton 4)                 |                  |              |              |
-| m8g.metal-48xl (Graviton 4)                 |                  |              |              |
+| Instance                                    | Host OS & Kernel  | Guest Rootfs | Guest Kernel |
+| :------------------------------------------ | :---------------- | :----------- | :----------- |
+| m5n.metal (Intel Cascade Lake)              | al2 linux_5.10    | ubuntu 24.04 | linux_5.10   |
+| m6i.metal (Intel Ice Lake)                  | al2023 linux_6.1  |              | linux_6.1    |
+|                                             | al2023 linux_6.18 |              |              |
+| m7i.metal-24xl (Intel Sapphire Rapids)      |                   |              |              |
+| m7i.metal-48xl (Intel Sapphire Rapids)      |                   |              |              |
+| **m8i.metal-48xl (Intel Granite Rapids)\*** |                   |              |              |
+| **m8i.metal-96xl (Intel Granite Rapids)\*** |                   |              |              |
+| m6a.metal (AMD Milan)                       |                   |              |              |
+| m7a.metal-48xl (AMD Genoa)                  |                   |              |              |
+| m6g.metal (Graviton 2)                      |                   |              |              |
+| m7g.metal (Graviton 3)                      |                   |              |              |
+| m8g.metal-24xl (Graviton 4)                 |                   |              |              |
+| m8g.metal-48xl (Graviton 4)                 |                   |              |              |
+| m9g.metal-48xl (Graviton 5)                 |                   |              |              |
 
 **\***: We **only** support AWS EC2 8th Gen Intel (\*8i) instances using a 6.1
-host kernel. This is due to poor kernel support for Granite Rapids CPUs on 5.10.
+or 6.18 host kernel. This is due to poor kernel support for Granite Rapids CPUs
+on 5.10.
 
 ## Known issues and Limitations
 
@@ -180,7 +191,7 @@ You can get in touch with the Firecracker community in the following ways:
 
 - Security-related issues, see our [security policy document](SECURITY.md).
 - Chat with us on our
-  [Slack workspace](https://join.slack.com/t/firecracker-microvm/shared_invite/zt-2tc0mfxpc-tU~HYAYSzLDl5XGGJU3YIg)
+  [Slack workspace](https://join.slack.com/t/firecracker-microvm/shared_invite/zt-3v81btcpe-usCf8Qk7k1gUlSAEKKdYMg)
   _Note: most of the maintainers are on a European time zone._
 - Open a GitHub issue in this repository.
 - Email the maintainers at

@@ -102,7 +102,6 @@ def validate_fc_metrics(metrics):
     net_metrics = [
         "activate_fails",
         "cfg_fails",
-        "mac_address_updates",
         "no_rx_avail_buffer",
         "no_tx_avail_buffer",
         "event_fails",
@@ -158,6 +157,7 @@ def validate_fc_metrics(metrics):
             "mmds_count",
             "vmm_version_count",
             "hotplug_memory_count",
+            "enclave_count",
         ],
         "i8042": [
             "error_count",
@@ -242,6 +242,10 @@ def validate_fc_metrics(metrics):
             "serial_fails",
             "hotplug_memory_count",
             "hotplug_memory_fails",
+            "enclave_count",
+            "enclave_fails",
+            "device_passthrough_count",
+            "device_passthrough_fails",
         ],
         "seccomp": [
             "num_faults",
@@ -357,6 +361,12 @@ def validate_fc_metrics(metrics):
             "missed_read_count",
             "missed_write_count",
         ]
+        firecracker_metrics["gpio_pl061"] = [
+            "error_count",
+            "interrupt_count",
+            "missed_read_count",
+            "missed_write_count",
+        ]
 
     # add vhost-user metrics to the schema if applicable
     vhost_user_devices = []
@@ -376,6 +386,16 @@ def validate_fc_metrics(metrics):
             firecracker_metrics[metrics_name] = net_metrics
 
     firecracker_metrics_schema = create_metrics_schema_objects(firecracker_metrics)
+
+    # "id" and "properties" are optional non-metric fields (see
+    # MetricsConfig.emit_id and MetricsConfig.properties): allow them when
+    # present, never require them, and keep every real metric strictly
+    # validated.
+    firecracker_metrics_schema["properties"]["id"] = {"type": "string"}
+    firecracker_metrics_schema["properties"]["properties"] = {
+        "type": "object",
+        "additionalProperties": {"type": "string"},
+    }
 
     jsonschema.validate(instance=metrics, schema=firecracker_metrics_schema)
 
@@ -397,6 +417,14 @@ def validate_fc_metrics(metrics):
             ):
                 jsonschema.validate(instance=metrics, schema=firecracker_metrics_schema)
             metrics["rtc"]["error_count"] = temp_pop_metrics
+
+            temp_pop_metrics = metrics["gpio_pl061"].pop("interrupt_count")
+            with pytest.raises(
+                jsonschema.ValidationError,
+                match="'interrupt_count' is a required property",
+            ):
+                jsonschema.validate(instance=metrics, schema=firecracker_metrics_schema)
+            metrics["gpio_pl061"]["interrupt_count"] = temp_pop_metrics
 
         for vhost_user_dev in vhost_user_devices:
             temp_pop_metrics = metrics[vhost_user_dev].pop("activate_time_us")
@@ -555,11 +583,15 @@ class FCMetricsMonitor(Thread):
         self.running = False
 
         self.metrics_logger = get_metrics_logger()
+        # Read the dimension from the logical GuestKernel so it matches
+        # `Microvm.dimensions` and is independent of the backend boot image
+        # (on enclave `kernel_file` is the EFI image, not a kernel version).
         self.metrics_logger.set_dimensions(
             {
                 "instance": global_props.instance,
                 "host_kernel": "linux-" + global_props.host_linux_version,
-                "guest_kernel": vm.kernel_file.stem[2:],
+                "guest_kernel": vm.guest_kernel.metric_id,
+                "backend": str(vm.backend),
             }
         )
         self.start()

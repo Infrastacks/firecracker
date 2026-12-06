@@ -88,6 +88,8 @@ pub mod dumbo;
 pub mod gdb;
 /// Logger
 pub mod logger;
+/// Handshake with a memory backend.
+pub mod mem_backend;
 /// microVM Metadata Service MMDS
 pub mod mmds;
 /// PCI specific emulation code.
@@ -108,6 +110,8 @@ pub mod snapshot;
 pub mod test_utils;
 /// Utility functions and struct
 pub mod utils;
+/// VFIO device configuration and emulation
+pub mod vfio;
 /// Wrappers over structures used to configure the VMM.
 pub mod vmm_config;
 /// Module with virtual state structs.
@@ -116,7 +120,9 @@ pub mod vstate;
 /// Module with initrd.
 pub mod initrd;
 
-use std::collections::HashMap;
+/// Nitro Enclaves kernel ioctl bindings.
+pub mod nitro_enclave;
+
 use std::io;
 use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Mutex};
@@ -125,6 +131,7 @@ use std::time::Duration;
 use device_manager::DeviceManager;
 use event_manager::{EventManager as BaseEventManager, EventOps, Events, MutEventSubscriber};
 use snapshot::Persist;
+use vm_memory::GuestMemoryBackend;
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::terminal::Terminal;
 use vstate::vcpu::{self, VcpuSendEventError};
@@ -145,6 +152,7 @@ use crate::devices::virtio::rng::Entropy;
 use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend};
 use crate::logger::{METRICS, MetricsError, log_dev_preview_warning};
 use crate::mmds::data_store::Mmds;
+use crate::nitro_enclave::enclave_vm::EnclaveVm;
 use crate::persist::{MicrovmState, MicrovmStateError, VmInfo};
 use crate::rate_limiter::BucketUpdate;
 use crate::resources::VmmConfig;
@@ -152,15 +160,18 @@ use crate::rpc_interface::VmmActionError;
 use crate::vmm_config::HotplugDeviceConfig;
 use crate::vmm_config::balloon::BalloonDeviceConfig;
 use crate::vmm_config::boot_source::BootSourceConfig;
+use crate::vmm_config::device_passthrough::DevicePassthroughConfig;
+use crate::vmm_config::enclave::EnclaveConfig;
 use crate::vmm_config::entropy::EntropyDeviceConfig;
 use crate::vmm_config::instance_info::{InstanceInfo, VmState};
 use crate::vmm_config::machine_config::MachineConfig;
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
 use crate::vmm_config::mmds::MmdsConfig;
 use crate::vmm_config::net::NetworkInterfaceConfig;
+use crate::vmm_config::snapshot::SnapshotType;
 use crate::vmm_config::vsock::VsockDeviceConfig;
 pub use crate::vstate::kvm::Kvm;
-use crate::vstate::memory::{GuestMemory, GuestMemoryMmap, GuestMemoryRegion};
+use crate::vstate::memory::{GuestMemoryMmap, GuestMemoryRegion};
 #[cfg(target_arch = "aarch64")]
 use crate::vstate::vcpu::VcpuState;
 pub use crate::vstate::vcpu::{Vcpu, VcpuConfig, VcpuEvent, VcpuHandle, VcpuResponse};
@@ -227,6 +238,9 @@ pub enum VmmError {
     DirtyBitmap(kvm_ioctls::Error),
     /// I8042 error: {0}
     I8042Error(devices::legacy::I8042DeviceError),
+    #[cfg(target_arch = "aarch64")]
+    /// PL061 GPIO error: {0}
+    PL061Error(devices::legacy::PL061Error),
     #[cfg(target_arch = "x86_64")]
     /// Cannot add devices to the legacy I/O Bus. {0}
     LegacyIOBus(device_manager::legacy::LegacyDeviceError),
@@ -234,8 +248,6 @@ pub enum VmmError {
     Metrics(MetricsError),
     /// Cannot add a device to the MMIO Bus. {0}
     RegisterMMIODevice(device_manager::mmio::MmioError),
-    /// Cannot install seccomp filters: {0}
-    SeccompFilters(seccomp::InstallationError),
     /// Error writing to the serial console: {0}
     Serial(io::Error),
     /// Error creating the vcpu: {0}
@@ -244,7 +256,7 @@ pub enum VmmError {
     VcpuEvent(vstate::vcpu::VcpuError),
     /// Cannot create a vCPU handle. {0}
     VcpuHandle(vstate::vcpu::VcpuError),
-    /// Failed to start vCPUs
+    /// Failed to start vCPUs: {0}
     VcpuStart(StartVcpusError),
     /// Failed to pause the vCPUs.
     VcpuPause,
@@ -264,16 +276,20 @@ pub enum VmmError {
     Kvm(#[from] vstate::kvm::KvmError),
     /// Failed perform action on device: {0}
     FindDeviceError(#[from] device_manager::FindDeviceError),
+    /// Nitro Enclave device error: {0}
+    NeDevice(#[from] device_manager::nitro_enclave::NeDeviceError),
     /// Block: {0}
     Block(#[from] BlockError),
     /// Balloon: {0}
     Balloon(#[from] BalloonError),
+    /// Operation not supported on this VM type
+    NotSupported,
     /// Failed to create memory hotplug device: {0}
     VirtioMem(#[from] VirtioMemError),
 }
 
-/// Shorthand type for KVM dirty page bitmap.
-pub type DirtyBitmap = HashMap<u32, Vec<u64>>;
+/// Dirty pages per guest memory region, in region order, one bit per page.
+pub type DirtyBitmap = Vec<Vec<u64>>;
 
 /// Returns the size of guest memory, in MiB.
 pub(crate) fn mem_size_mib(guest_memory: &GuestMemoryMmap) -> u64 {
@@ -307,6 +323,8 @@ pub struct Vmm {
     pub vm: Vm,
     // Device manager
     device_manager: DeviceManager,
+    // Cleared once a device writing guest memory without dirty tracking is hot-plugged
+    can_create_diff_snapshots: bool,
 }
 
 impl Vmm {
@@ -353,6 +371,7 @@ impl Vmm {
         let mut memory_hotplug = None;
         let mut mmds_ipv4_address = None;
         let mut mmds_ref = None;
+        let mut device_passthrough = Vec::new();
 
         self.device_manager
             .for_each_virtio_device(|device_type, device| match device_type {
@@ -400,6 +419,12 @@ impl Vmm {
                 }
             });
 
+        if let Some(pci_devices) = self.device_manager.pci_devices() {
+            for device in pci_devices.vfio_devices.iter() {
+                device_passthrough.push(device.lock().unwrap().config.clone());
+            }
+        }
+
         let mmds_config = mmds_ref.map(|mmds| {
             let mmds = mmds.lock().expect("Poisoned lock");
             MmdsConfig {
@@ -429,11 +454,26 @@ impl Vmm {
             // serial_config is marked serde(skip) so that it doesnt end up in snapshots
             serial_config: None,
             memory_hotplug,
+            enclave: self.enclave_config(),
+            device_passthrough,
         }
     }
 
-    /// Check if the VM has any devices without snapshot support
-    pub fn check_unsnapshottable_devices(&self) -> Result<(), MicrovmStateError> {
+    /// The config of the running enclave, reconstructed from the `EnclaveVm`, or
+    /// `None` for a non-enclave (KVM) VM. The single source of truth for the
+    /// enclave config after boot.
+    pub fn enclave_config(&self) -> Option<EnclaveConfig> {
+        self.vm.as_enclave().map(EnclaveVm::config)
+    }
+
+    /// Check if the VMM can be snapshotted
+    pub fn can_snapshot(&self, snapshot_type: SnapshotType) -> Result<(), MicrovmStateError> {
+        if self.vm.as_kvm().is_none() {
+            return Err(MicrovmStateError::NotAllowed(
+                "snapshot requires KVM".into(),
+            ));
+        }
+
         let mut tuples = Vec::new();
         self.device_manager
             .for_each_virtio_device(|device_type, device| {
@@ -444,18 +484,40 @@ impl Vmm {
                     tuples.push(("vhost-user-block", b.id().to_owned()));
                 }
             });
-        if tuples.is_empty() {
-            Ok(())
-        } else {
+        if let Some(pci_devices) = self.device_manager.pci_devices() {
+            for device in pci_devices.vfio_devices.iter() {
+                tuples.push((
+                    "passthrough device",
+                    device.lock().unwrap().config.id.clone(),
+                ));
+            }
+        }
+        if !tuples.is_empty() {
             let msg = tuples
                 .iter()
                 .map(|(t, id)| format!("{t}(id: {id})"))
                 .collect::<Vec<_>>()
                 .join(",");
-            Err(MicrovmStateError::NotAllowed(format!(
+            return Err(MicrovmStateError::NotAllowed(format!(
                 "Devices without snapshot support are present: {msg}"
-            )))
+            )));
         }
+
+        if self.instance_info.state != VmState::Paused {
+            return Err(MicrovmStateError::NotAllowed(
+                "snapshot requires a paused microVM".into(),
+            ));
+        }
+
+        if snapshot_type == SnapshotType::Diff && !self.can_create_diff_snapshots {
+            return Err(MicrovmStateError::NotAllowed(
+                "Diff snapshots are not allowed after hot-plugging passthrough or vhost-user \
+                 devices until a Full snapshot is taken"
+                    .into(),
+            ));
+        }
+
+        Ok(())
     }
 
     /// Sends a resume command to the vCPUs.
@@ -471,6 +533,10 @@ impl Vmm {
     }
 
     /// Sends a pause command to the vCPUs.
+    ///
+    /// This only parks the vCPU threads. Device emulation is stopped by
+    /// `ApiServerAdapter::handle_request`, which after a successful pause stops polling
+    /// the event loop and only serves API requests until `Resume`.
     pub fn pause_vm(&mut self) -> Result<(), VmmError> {
         let kvm_vm = self
             .vm
@@ -481,22 +547,47 @@ impl Vmm {
         Ok(())
     }
 
-    /// Injects CTRL+ALT+DEL keystroke combo in the i8042 device.
-    #[cfg(target_arch = "x86_64")]
+    /// Injects the external graceful-shutdown event into the guest.
     pub fn send_ctrl_alt_del(&mut self) -> Result<(), VmmError> {
-        self.device_manager
-            .legacy_devices
-            .i8042
-            .lock()
-            .expect("i8042 lock was poisoned")
-            .trigger_ctrl_alt_del()
-            .map_err(VmmError::I8042Error)
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.device_manager
+                .legacy_devices
+                .as_ref()
+                .ok_or(VmmError::NotSupported)?
+                .i8042
+                .lock()
+                .expect("i8042 lock was poisoned")
+                .trigger_ctrl_alt_del()
+                .map_err(VmmError::I8042Error)
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            let gpio = self
+                .device_manager
+                .mmio_platform_devices
+                .gpio_pl061
+                .as_ref()
+                .ok_or(device_manager::FindDeviceError::DeviceNotFound)?
+                .inner
+                .clone();
+
+            // Press the virtual power button. The device holds the line asserted until the
+            // guest reads it back and then releases it itself, so there is nothing to time
+            // out here: the press survives a paused vCPU and is delivered on resume, and it
+            // is carried across a snapshot as part of the PL061 register state.
+            gpio.lock()
+                .expect("PL061 lock was poisoned")
+                .trigger_power_button()
+                .map_err(VmmError::PL061Error)?;
+
+            Ok(())
+        }
     }
 
     /// Saves the state of a paused Microvm.
     pub fn save_state(&mut self, vm_info: &VmInfo) -> Result<MicrovmState, MicrovmStateError> {
-        self.check_unsnapshottable_devices()?;
-
         // We need to save device state before saving KVM state.
         // Some devices, (at the time of writing this comment block device with async engine)
         // might modify the VirtIO transport and send an interrupt to the guest. If we save KVM
@@ -555,6 +646,14 @@ impl Vmm {
             .with_virtio_device(drive_id, |block: &mut Block| {
                 block.update_disk_image(path_on_host)
             })??;
+
+        if let Some(enclave_vm) = self.vm.as_enclave() {
+            // The host view is authoritative; an ioctl failure may leave the enclave mirror stale.
+            self.device_manager
+                .enclave_devices()
+                .expect("enclave VM requires enclave virtio transport")
+                .update_device_config(VirtioDeviceType::Block, drive_id, enclave_vm.enclave_fd())?;
+        }
         Ok(())
     }
 
@@ -654,7 +753,7 @@ impl Vmm {
     }
 
     /// Returns the current state of the memory hotplug device.
-    pub fn update_memory_hotplug_size(&self, requested_size_mib: usize) -> Result<(), VmmError> {
+    pub fn update_memory_hotplug_size(&self, requested_size_mib: u32) -> Result<(), VmmError> {
         self.device_manager
             .with_virtio_device(VIRTIO_MEM_DEV_ID, |dev: &mut VirtioMem| {
                 dev.update_requested_size(requested_size_mib)
@@ -707,13 +806,35 @@ impl Vmm {
         event_manager: &mut EventManager,
     ) -> Result<(), VmmActionError> {
         log_dev_preview_warning("PCI device hotplug", None);
+        if let HotplugDeviceConfig::Block(block_config) = &config {
+            self.machine_config
+                .validate_num_queues(&block_config.drive_id, block_config.num_queues)?;
+        }
+        let is_vhost_user = config.is_vhost_user();
+        self.device_manager
+            .hotplug_device(&self.vm, config, event_manager)?;
+
+        if is_vhost_user {
+            self.can_create_diff_snapshots = false;
+        }
+        Ok(())
+    }
+
+    /// Attaches a passthrough device after VM start
+    pub fn hotplug_passthrough_device(
+        &mut self,
+        config: DevicePassthroughConfig,
+    ) -> Result<(), VmmActionError> {
+        log_dev_preview_warning("device passthrough hotplug", None);
         let kvm_vm = self
             .vm
             .as_kvm()
-            .ok_or_else(|| VmmActionError::NotSupported("Operation requires KVM".to_string()))?
-            .clone();
+            .ok_or_else(|| VmmActionError::NotSupported("Operation requires KVM".to_string()))?;
         self.device_manager
-            .hotplug_device(kvm_vm, config, event_manager)
+            .hotplug_passthrough_device(kvm_vm, config)?;
+
+        self.can_create_diff_snapshots = false;
+        Ok(())
     }
 
     /// Detaches a device after VM start
@@ -722,6 +843,7 @@ impl Vmm {
         &mut self,
         device_id: VirtioDeviceId,
         event_manager: &mut EventManager,
+        force: bool,
     ) -> Result<(), VmmActionError> {
         log_dev_preview_warning("PCI device hot-unplug", None);
         let kvm_vm = self
@@ -730,7 +852,30 @@ impl Vmm {
             .ok_or_else(|| VmmActionError::NotSupported("Operation requires KVM".to_string()))?
             .clone();
         self.device_manager
-            .hot_unplug_device(kvm_vm, device_id, event_manager)
+            .hot_unplug_device(kvm_vm, device_id, event_manager, force)
+    }
+
+    /// Detaches a passthrough device after VM start
+    pub fn hot_unplug_passthrough_device(
+        &mut self,
+        id: String,
+        force: bool,
+    ) -> Result<(), VmmActionError> {
+        log_dev_preview_warning("device passthrough hot-unplug", None);
+        let kvm_vm = self
+            .vm
+            .as_kvm()
+            .ok_or_else(|| VmmActionError::NotSupported("Operation requires KVM".to_string()))?;
+        self.device_manager
+            .hot_unplug_passthrough_device(kvm_vm, id, force)
+    }
+
+    /// Remove any devices that the guest acknowledged that they can go.
+    pub fn complete_hotplug_removals(&mut self, event_manager: &mut EventManager) {
+        if let Some(kvm_vm) = self.vm.as_kvm() {
+            self.device_manager
+                .complete_hotplug_removals(kvm_vm, event_manager);
+        }
     }
 }
 
@@ -766,6 +911,9 @@ impl Drop for Vmm {
             kvm_vm.shutdown_vcpus();
         }
 
+        // The devices go with the Vmm; commit the dirty pages before dropping them.
+        self.device_manager.commit_dirty();
+
         if let Err(err) = std::io::stdin().lock().set_canon_mode() {
             warn!("Cannot set canonical mode for the terminal. {:?}", err);
         }
@@ -788,6 +936,17 @@ impl MutEventSubscriber for Vmm {
     fn process(&mut self, event: Events, _: &mut EventOps) {
         let source = event.fd();
         let event_set = event.event_set();
+
+        // We can't call complete_hotplug_removals() here because we have no
+        // reference to the EventManager. Simply drain the eventfd so it stops
+        // firing. complete_hotplug_removals() is called in the VMM event loop.
+        if let Some(evt) = self.device_manager.hotplug_completion_evt()
+            && source == evt.as_raw_fd()
+            && event_set == EventSet::IN
+        {
+            let _ = evt.read();
+            return;
+        }
 
         match &self.vm {
             Vm::Kvm(kvm_vm) => {
@@ -821,6 +980,28 @@ impl MutEventSubscriber for Vmm {
                     error!("Spurious EventManager event for handler: Vmm");
                 }
             }
+            Vm::Enclave(enclave_vm) => {
+                if source != enclave_vm.enclave_raw_fd() {
+                    error!(
+                        "Spurious EventManager event for handler: Vmm (fd={}, event_set={:?})",
+                        source, event_set
+                    );
+                    return;
+                }
+                // Final serial drain before stopping, so a crash right after
+                // boot still reaches the log.
+                enclave_vm.flush_console();
+                if event_set.contains(EventSet::ERROR) {
+                    error!("Enclave exited with error (event_set={event_set:?})");
+                    self.stop(FcExitCode::GenericError);
+                } else if event_set.contains(EventSet::HANG_UP) || event_set.contains(EventSet::IN)
+                {
+                    info!("Enclave exited (event_set={event_set:?})");
+                    self.stop(FcExitCode::Ok);
+                } else {
+                    debug!("Unhandled enclave fd event set {event_set:?}; not stopping");
+                }
+            }
         }
     }
 
@@ -831,6 +1012,19 @@ impl MutEventSubscriber for Vmm {
                     error!("Failed to register vmm exit event: {}", err);
                 }
             }
+            Vm::Enclave(enclave_vm) => {
+                if let Err(err) = ops.add(Events::new_raw(
+                    enclave_vm.enclave_raw_fd(),
+                    EventSet::IN | EventSet::HANG_UP | EventSet::ERROR,
+                )) {
+                    error!("Failed to register enclave fd event: {}", err);
+                }
+            }
+        }
+        if let Some(evt) = self.device_manager.hotplug_completion_evt()
+            && let Err(err) = ops.add(Events::new(evt, EventSet::IN))
+        {
+            error!("Failed to register hot-unplug completion event: {}", err);
         }
     }
 }

@@ -15,7 +15,7 @@ impl Entropy {
 
     fn register_runtime_events(&self, ops: &mut EventOps) {
         if let Err(err) = ops.add(Events::with_data(
-            &self.queue_events()[RNG_QUEUE],
+            self.queue_event(RNG_QUEUE).unwrap(),
             Self::PROCESS_ENTROPY_QUEUE,
             EventSet::IN,
         )) {
@@ -83,6 +83,16 @@ impl MutEventSubscriber for Entropy {
 
         if !self.is_activated() {
             warn!("entropy: The device is not activated yet. Spurious event received: {source}");
+            match source {
+                Self::PROCESS_ACTIVATE => {
+                    let _ = self.activate_event().read();
+                }
+                Self::PROCESS_ENTROPY_QUEUE => self.drain_queue_events(),
+                Self::PROCESS_RATE_LIMITER => {
+                    let _ = self.rate_limiter.event_handler();
+                }
+                _ => (),
+            }
             return;
         }
 

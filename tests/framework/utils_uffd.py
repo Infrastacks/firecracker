@@ -5,8 +5,9 @@
 import os
 import stat
 import subprocess
-import time
 from pathlib import Path
+
+from tenacity import Retrying, retry_if_exception_type, stop_after_delay, wait_fixed
 
 from framework.utils import chroot
 from host_tools import cargo_build
@@ -15,7 +16,12 @@ SOCKET_PATH = "/firecracker-uffd.sock"
 
 
 class UffdHandler:
-    """Describe the UFFD page fault handler process."""
+    """Describe the UFFD page fault handler process.
+
+    The handler serves page faults from a snapshot on restore, or just holds
+    the guest memory memfd when started without a snapshot, as the memory
+    backend of a boot (`machine-config.mem_backend`).
+    """
 
     def __init__(
         self, name, socket_path, snapshot: "Snapshot", chroot_path, log_file_name
@@ -37,20 +43,26 @@ class UffdHandler:
 
             chroot_log_file = Path("/") / self._log_file
             with open(chroot_log_file, "w", encoding="utf-8") as logfile:
-                args = [
-                    f"/{self._handler_name}",
-                    self.socket_path,
-                    self.snapshot.mem.name,
-                ]
+                args = [f"/{self._handler_name}", self.socket_path]
+                if self.snapshot is not None:
+                    args.append(self.snapshot.mem.name)
                 self._proc = subprocess.Popen(
                     args, stdout=logfile, stderr=subprocess.STDOUT
                 )
 
-            # Give it time start and fail, if it really has too (bad things happen).
-            time.sleep(1)
-            if not self.is_running():
-                print(chroot_log_file.read_text(encoding="utf-8"))
-                assert False, "Could not start PF handler!"
+            # Wait for the handler to create the socket (UnixListener::bind
+            # binds and listens in one go), unless it exits first.
+            for attempt in Retrying(
+                retry=retry_if_exception_type(AssertionError),
+                wait=wait_fixed(0.05),
+                stop=stop_after_delay(5),
+                reraise=True,
+            ):
+                with attempt:
+                    if not self.is_running():
+                        log = chroot_log_file.read_text(encoding="utf-8")
+                        raise RuntimeError(f"Could not start PF handler!\n{log}")
+                    assert Path(self.socket_path).exists(), "PF handler socket missing"
 
             # The page fault handler will create the socket path with root rights.
             # Change rights to the jailer's.
@@ -82,10 +94,24 @@ class UffdHandler:
         assert self.is_running()
 
         self.proc.kill()
+        self.proc.wait(timeout=5)
+        self._proc = None
 
-    def mark_killed(self):
-        """Marks the uffd handler as already dead"""
-        assert not self.is_running()
+    def mark_killed(self, timeout=10):
+        """Wait for the uffd handler to exit on its own, and mark it dead.
+
+        Used when the handler is expected to die by itself (e.g. the malicious
+        handler panics on the first page fault). Process exit after a panic is
+        not instantaneous, so wait for a given timeout duration before raising.
+        """
+        if self._proc is not None:
+            try:
+                self._proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                raise AssertionError(
+                    f"UFFD handler '{self._handler_name}' still running "
+                    f"{timeout}s after it should have died. Logs:\n{self.log_data}"
+                ) from None
 
         self._proc = None
 
@@ -96,7 +122,11 @@ class UffdHandler:
 
 
 def spawn_pf_handler(vm, handler_path, jailed_snapshot):
-    """Spawn page fault handler process."""
+    """Spawn page fault handler process.
+
+    `jailed_snapshot` is the snapshot to populate page faults from, or `None`
+    for the memory backend of a boot.
+    """
     # Copy snapshot memory file into chroot of microVM.
     # Copy the valid page fault binary into chroot of microVM.
     jailed_handler = vm.create_jailed_resource(handler_path)

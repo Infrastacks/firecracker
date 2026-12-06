@@ -5,12 +5,14 @@
 # pylint: disable=too-many-lines
 import json
 import random
+import re
 import string
 import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
 from framework.utils import (
     configure_mmds,
     generate_mmds_get_request,
@@ -18,6 +20,7 @@ from framework.utils import (
     populate_data_store,
     run_guest_cmd,
 )
+from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
 # Minimum lifetime of token.
 MIN_TOKEN_TTL_SECONDS = 1
@@ -29,13 +32,14 @@ DEFAULT_IPV4 = "169.254.169.254"
 MMDS_VERSIONS = ["V2", "V1"]
 
 
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
 @pytest.mark.parametrize("imds_compat", [True, False])
-def test_mmds_token(uvm_plain, version, imds_compat):
+def test_mmds_token(uvm, version, imds_compat):
     """
     Test MMDS with no token / invalid token / valid token.
     """
-    test_microvm = uvm_plain
+    test_microvm = uvm
     test_microvm.spawn()
 
     test_microvm.add_net_iface()
@@ -92,12 +96,13 @@ def test_mmds_token(uvm_plain, version, imds_compat):
     assert metrics["mmds"]["rx_no_token"] == 0
 
 
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
-def test_custom_ipv4(uvm_plain, version):
+def test_custom_ipv4(uvm, version):
     """
     Test the API for MMDS custom ipv4 support.
     """
-    test_microvm = uvm_plain
+    test_microvm = uvm
     test_microvm.spawn()
 
     data_store = {
@@ -179,16 +184,17 @@ def test_custom_ipv4(uvm_plain, version):
     run_guest_cmd(ssh_connection, cmd, data_store["latest"]["meta-data"], use_json=True)
 
 
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
 @pytest.mark.parametrize("imds_compat", [None, False, True])
 @pytest.mark.parametrize("app_json", [False, True])
-def test_mmds_response(uvm_plain, version, imds_compat, app_json):
+def test_mmds_response(uvm, version, imds_compat, app_json):
     """
     Test MMDS responses to various datastore requests.
     """
     expected_json = not imds_compat and app_json
 
-    test_microvm = uvm_plain
+    test_microvm = uvm
     test_microvm.spawn()
 
     test_microvm.add_net_iface()
@@ -280,12 +286,13 @@ def test_mmds_response(uvm_plain, version, imds_compat, app_json):
         )
 
 
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
-def test_larger_than_mss_payloads(uvm_plain, version):
+def test_larger_than_mss_payloads(uvm, version):
     """
     Test MMDS content for payloads larger than MSS.
     """
-    test_microvm = uvm_plain
+    test_microvm = uvm
     test_microvm.spawn()
 
     # Attach network device.
@@ -348,12 +355,13 @@ def test_larger_than_mss_payloads(uvm_plain, version):
     run_guest_cmd(ssh_connection, cmd, lower_than_mss)
 
 
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
-def test_mmds_dummy(uvm_plain, version):
+def test_mmds_dummy(uvm, version):
     """
     Test the API and guest facing features of the microVM MetaData Service.
     """
-    test_microvm = uvm_plain
+    test_microvm = uvm
     test_microvm.spawn()
 
     # Attach network device.
@@ -393,12 +401,13 @@ def test_mmds_dummy(uvm_plain, version):
     assert response.json() == dummy_json
 
 
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
-def test_guest_mmds_hang(uvm_plain, version):
+def test_guest_mmds_hang(uvm, version):
     """
     Test the MMDS json endpoint when Content-Length larger than actual length.
     """
-    test_microvm = uvm_plain
+    test_microvm = uvm
     test_microvm.spawn()
 
     # Attach network device.
@@ -446,12 +455,119 @@ def test_guest_mmds_hang(uvm_plain, version):
         assert "Invalid request" in stdout
 
 
+def exchange(ssh_connection, request):
+    """Send `request` from inside the guest over a connection of its own.
+
+    Returns the status code of every response that came back, and the bytes
+    they came in. MMDS is only reachable from the guest, and `socat` sends the
+    request exactly as given, which no HTTP client would do. The octal escapes
+    keep the shell out of the payload.
+    """
+    escaped = "".join(f"\\{byte:03o}" for byte in request)
+    _, stdout, _ = ssh_connection.check_output(
+        f"printf '{escaped}' | socat -t 2 - TCP:{DEFAULT_IPV4}:80"
+    )
+    return re.findall(r"HTTP/1\.[01] (\d{3})", stdout), stdout
+
+
+def token_request():
+    """Return a well-formed MMDS token request."""
+    return (
+        f"PUT /latest/api/token HTTP/1.1\r\n"
+        f"Host: {DEFAULT_IPV4}\r\n"
+        f"X-metadata-token-ttl-seconds: 60\r\n"
+        f"Content-Length: 0\r\n\r\n"
+    ).encode()
+
+
+def rejected_request(framing, body):
+    """Return a request MMDS rejects, with `body` where its body would be.
+
+    `X-Forwarded-For` means MMDS answers the request itself with an error and
+    no token, so a token in the response can only come from `body` having been
+    answered as a request of its own. `framing` picks how another HTTP
+    implementation could read `body` as this request's body.
+    """
+    headers = (
+        f"PUT /latest/api/token HTTP/1.1\r\n"
+        f"Host: {DEFAULT_IPV4}\r\n"
+        f"X-Forwarded-For: 10.0.0.1\r\n"
+        f"X-metadata-token-ttl-seconds: 60\r\n"
+    ).encode()
+    if framing == "bare_lf":
+        # micro_http ends header lines only at CRLF, so it reads the whole of
+        # this as the X-Pad value and sees no Content-Length at all.
+        return (
+            headers + f"X-Pad: pad\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+        )
+    if framing == "duplicate_content_length":
+        # micro_http keeps the last Content-Length and so sees no body, while
+        # an implementation that keeps the first one sees `body`.
+        return (
+            headers
+            + f"Content-Length: {len(body)}\r\nContent-Length: 0\r\n\r\n".encode()
+            + body
+        )
+    assert framing == "content_length", framing
+    return headers + f"Content-Length: {len(body)}\r\n\r\n".encode() + body
+
+
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pytest.mark.parametrize(
+    "framing", ["content_length", "bare_lf", "duplicate_content_length"]
+)
+def test_mmds_rejected_request_ignores_what_follows(uvm, framing):
+    """Answer a rejected request once, and nothing else sent on that connection."""
+    test_microvm = uvm
+    test_microvm.spawn()
+    test_microvm.add_net_iface()
+    configure_mmds(test_microvm, version="V2", iface_ids=["eth0"])
+    populate_data_store(test_microvm, {"foo": "bar"})
+    test_microvm.basic_config(vcpu_count=1)
+    test_microvm.start()
+    ssh_connection = test_microvm.ssh
+    run_guest_cmd(ssh_connection, f"ip route add {DEFAULT_IPV4} dev eth0", "")
+
+    valid = token_request()
+
+    # A positive control, so that a request which never reaches MMDS at all
+    # cannot make the assertions below pass.
+    statuses, reply = exchange(ssh_connection, valid)
+    assert statuses == ["200"], reply
+    token = reply.split("\r\n\r\n", 1)[1]
+    assert token, reply
+    run_guest_cmd(
+        ssh_connection,
+        generate_mmds_get_request(DEFAULT_IPV4, token, app_json=False) + "foo",
+        "bar",
+    )
+
+    # Well-formed pipelining and ordinary curl clients must remain supported.
+    statuses, reply = exchange(ssh_connection, valid + valid)
+    assert statuses == ["200", "200"], reply
+    curl_token = generate_mmds_session_token(ssh_connection, DEFAULT_IPV4, 60)
+    assert curl_token
+    run_guest_cmd(
+        ssh_connection,
+        generate_mmds_get_request(DEFAULT_IPV4, curl_token, app_json=False) + "foo",
+        "bar",
+    )
+
+    # Every response that arrived is listed, so a lone 400 means the token
+    # request placed in the body was never answered. The connection closing is
+    # covered by the endpoint unit tests, because socat half-closes as soon as
+    # it has sent the request, which makes MMDS close either way.
+    statuses, reply = exchange(ssh_connection, rejected_request(framing, valid))
+    assert statuses == ["400"], reply
+
+
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
-def test_mmds_limit_scenario(uvm_plain, version):
+def test_mmds_limit_scenario(uvm, version):
     """
     Test the MMDS json endpoint when data store size reaches the limit.
     """
-    test_microvm = uvm_plain
+    test_microvm = uvm
     # Set a large enough limit for the API so that requests actually reach the
     # MMDS server.
     test_microvm.jailer.extra_args.update(
@@ -514,16 +630,18 @@ def test_mmds_limit_scenario(uvm_plain, version):
     assert len(str(response.json()).replace(" ", "")) == 158
 
 
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
 @pytest.mark.parametrize("imds_compat", [None, False, True])
-def test_mmds_snapshot(uvm_nano, microvm_factory, version, imds_compat):
+@pin_vm_backend(VM_BACKEND_KVM)
+def test_mmds_snapshot(uvm_configured, microvm_factory, version, imds_compat):
     """
     Test MMDS behavior by restoring a snapshot on current FC versions.
 
     Ensures that the version is persisted or initialised with the default if
     the firecracker version does not support it.
     """
-    basevm = uvm_nano
+    basevm = uvm_configured
     basevm.add_net_iface()
     ipv4_address = "169.254.169.250"
 
@@ -613,11 +731,12 @@ def test_mmds_snapshot(uvm_nano, microvm_factory, version, imds_compat):
     run_guest_cmd(ssh_connection, cmd, expected_response, use_json=not imds_compat)
 
 
-def test_mmds_v2_negative(uvm_plain):
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_mmds_v2_negative(uvm):
     """
     Test invalid MMDS GET/PUT requests when using V2.
     """
-    test_microvm = uvm_plain
+    test_microvm = uvm
     test_microvm.spawn()
 
     # Attach network device.
@@ -717,11 +836,12 @@ def test_mmds_v2_negative(uvm_plain):
     )
 
 
-def test_deprecated_mmds_config(uvm_plain):
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_deprecated_mmds_config(uvm):
     """
     Test deprecated Mmds configs.
     """
-    test_microvm = uvm_plain
+    test_microvm = uvm
     test_microvm.spawn()
     test_microvm.basic_config()
     # Attach network device.
@@ -785,14 +905,15 @@ def _configure_with_aws_credentials(microvm, version, imds_compat):
     return ssh_connection
 
 
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
 @pytest.mark.parametrize("imds_compat", [None, False, True])
 @pytest.mark.parametrize("sdk", ["py", "go"])
-def test_aws_credential_provider(uvm_plain, version, imds_compat, sdk):
+def test_aws_credential_provider(uvm, version, imds_compat, sdk):
     """
     Test AWS SDK's credential provider works on MMDS
     """
-    ssh_connection = _configure_with_aws_credentials(uvm_plain, version, imds_compat)
+    ssh_connection = _configure_with_aws_credentials(uvm, version, imds_compat)
 
     match sdk:
         case "py":
@@ -821,11 +942,10 @@ EOF
     assert stdout == "AAA,BBB,CCC\n", stderr
 
 
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
 @pytest.mark.parametrize("imds_compat", [None, False, True])
-def test_go_sdk_credential_provider_with_custom_endpoint(
-    uvm_plain, version, imds_compat
-):
+def test_go_sdk_credential_provider_with_custom_endpoint(uvm, version, imds_compat):
     """
     Test AWS SDK's credential provider with custom endpoint.
 
@@ -835,7 +955,7 @@ def test_go_sdk_credential_provider_with_custom_endpoint(
     (i.e. wrapped with doublequotes) with "Content-Type: application/json" but
     AWS SDK for Go expects only the inner JSON object.
     """
-    ssh_connection = _configure_with_aws_credentials(uvm_plain, version, imds_compat)
+    ssh_connection = _configure_with_aws_credentials(uvm, version, imds_compat)
 
     cmd = "/usr/local/bin/go_sdk_cred_provider_with_custom_endpoint"
     ret, stdout, stderr = ssh_connection.run(cmd)

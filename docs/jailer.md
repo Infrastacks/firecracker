@@ -81,7 +81,12 @@ jailer --id <id> \
   format: `<resource>=<value>` (e.g `no-file=1024`) and can be used multiple
   times to set multiple bounds. Current available resources that can be limited
   using this argument are:
-  - `fsize`: The maximum size in bytes for files created by the process.
+  - `fsize`: The maximum size in bytes for files created by the process. This
+    bounds the size of memory snapshot files and, when a
+    [vhost-user](api_requests/block-vhost-user.md#resource-limit-in-jailer)
+    device or a [memory backend](snapshotting/shared-memfd.md) is configured, of
+    the `memfd` backing guest memory. Both are as large as guest DRAM plus the
+    hotpluggable memory region, if any.
   - `no-file`: Specifies a value one greater than the maximum file descriptor
     number that can be opened by this process.
 
@@ -138,10 +143,13 @@ After starting, the Jailer goes through the following operations:
   current working directory to the new root, unmount the old root mount point,
   and call `chroot` into the current directory.
 - Use `mknod` to create a `/dev/net/tun` equivalent inside the jail.
-- Use `mknod` to create a `/dev/kvm` equivalent inside the jail.
+- Use `mknod` to create a `/dev/kvm` equivalent inside the jail. When
+  `/dev/nitro_enclaves` is present on the host, create an equivalent for it too,
+  so the jail can run [Nitro Sandboxes](nitro-sandboxes/README.md).
 - Use `chown` to change ownership of the `<chroot_dir>` (root path `/` as seen
-  by the jailed firecracker), `/dev/net/tun`, `/dev/kvm`. The ownership is
-  changed to the provided `<uid>:<gid>`.
+  by the jailed firecracker), `/dev/net/tun`, `/dev/kvm`, and
+  `/dev/nitro_enclaves` when present. The ownership is changed to the provided
+  `<uid>:<gid>`.
 - If `--netns <netns>` is present, attempt to join the specified network
   namespace.
 - If `--daemonize` is specified, call `setsid()` and redirect `STDIN`, `STDOUT`,

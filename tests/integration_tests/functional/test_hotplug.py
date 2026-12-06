@@ -3,44 +3,138 @@
 """Tests for PCI device hotplug"""
 
 import os
+import time
+from http import HTTPStatus
 
 import pytest
 
 import host_tools.drive as drive_tools
 import host_tools.network as net_tools
+from framework.artifacts import (
+    ACPI_GUEST_KERNELS,
+    GUEST_KERNEL_DEFAULT,
+    pin_guest_kernel,
+    pin_hotplug_ports,
+    pin_pci,
+)
+from framework.utils_cpu_templates import ALL_CPU_TEMPLATES, pin_cpu_template
+from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
+from integration_tests.functional.test_max_devices import max_devices
+
+# The guest's pciehp driver sleeps for 120ms after a hot-plug (add some buffer)
+PLUG_SLEEP = 0.4
+# The guest's pciehp driver sleeps for 5 seconds after a hot-unplug (add some buffer)
+UNPLUG_SLEEP = 6
 
 VIRTIO_PCI_VENDOR_ID = 0x1AF4
 VIRTIO_PCI_DEVICE_ID_NET = 0x1041
 VIRTIO_PCI_DEVICE_ID_BLOCK = 0x1042
 VIRTIO_PCI_DEVICE_ID_PMEM = 0x105B
+# Nitro Security Module. Provided by the hypervisor to confidential enclaves,
+# so it is not one of the device slots the VMM gets to fill.
+VIRTIO_PCI_DEVICE_ID_NSM = 0x1061
 
 
-def test_hotplug_block(uvm_any_with_pci):
+def count_vmm_virtio_devices(vm):
+    """Count virtio devices the VMM attached, as seen by the guest.
+
+    Not the same as counting `lspci` lines: those also include host and PCI
+    bridges, and an enclave guest has dozens of PCIe root ports.
+    """
+    _, lspci, _ = vm.ssh.check_output("lspci -n")
+    return sum(
+        f"{VIRTIO_PCI_VENDOR_ID:04x}:" in line
+        and f"{VIRTIO_PCI_DEVICE_ID_NSM:04x}" not in line
+        for line in lspci.splitlines()
+    )
+
+
+# Not pinned as a module: hot-plugging works on enclaves, so tests that can run
+# there do, skipping only their hot-unplug half. The rest carry their own pin.
+
+
+# Shadows the shared stage: enclaves reject runtime hotplug unless started with
+# `hotplug_mode`, which the shared stage does not pass. `uvm_restored` resolves
+# `uvm_booted` by name, so `uvm_any` picks this up for both lifecycle states.
+@pytest.fixture
+def uvm_booted(uvm_configured):
+    """Booted microVM that accepts hotplugged devices."""
+    start_kwargs = {"hotplug_mode": True} if uvm_configured.backend.is_enclave else {}
+    uvm_configured.add_net_iface()
+    uvm_configured.start(**start_kwargs)
+    return uvm_configured
+
+
+def attached_drives(vm):
+    """Return the IDs of the block devices Firecracker has attached."""
+    return {drive["drive_id"] for drive in vm.api.vm_config.get().json()["drives"]}
+
+
+def plug_block(vm, drive_id, host_file):
+    """Hot-plug a block device backed by host_file."""
+    vm.api.drive.put(
+        drive_id=drive_id,
+        path_on_host=vm.create_jailed_resource(host_file.path),
+        is_root_device=False,
+        is_read_only=False,
+    )
+    vm.disks[drive_id] = host_file.path
+
+
+@pin_pci(True)
+@pin_cpu_template(ALL_CPU_TEMPLATES)
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
+@pin_hotplug_ports(2)
+def test_hotplug_block(uvm_any):
     """
     Test hotplugging a block device after VM start.
     Test that the device appears in lspci and is usable.
     Test that invalid hotplug request are rejected.
-    Test hot-unplugging the device.
+    Test hot-unplugging the device, on backends that support it.
     """
-    vm = uvm_any_with_pci
+    vm = uvm_any
 
     # Snapshot lspci output before hotplug
     _, lspci_before, _ = vm.ssh.check_output("lspci -n")
 
     # Hotplug a block device
     host_file = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "block0"), size=4)
+    path_on_host = vm.create_jailed_resource(host_file.path)
+    if vm.backend is VM_BACKEND_KVM:
+        with pytest.raises(RuntimeError) as exc_info:
+            vm.api.drive.put(
+                drive_id="block0",
+                path_on_host=path_on_host,
+                is_root_device=False,
+                is_read_only=False,
+                dmb_size_mib=32,
+            )
+        assert exc_info.value.args[2].status_code == HTTPStatus.BAD_REQUEST
+        error = str(exc_info.value.args[0])
+        assert "dmb_size_mib" in error
+        assert "block0" in error
+        assert "block0" not in {
+            drive["drive_id"] for drive in vm.api.vm_config.get().json()["drives"]
+        }
+
     vm.api.drive.put(
         drive_id="block0",
-        path_on_host=vm.create_jailed_resource(host_file.path),
+        path_on_host=path_on_host,
         is_root_device=False,
         is_read_only=False,
         rate_limiter={
             "ops": {"size": 100, "refill_time": 100},
         },
+        num_queues=2,
     )
+    if vm.backend is VM_BACKEND_KVM:
+        drives = {
+            drive["drive_id"]: drive
+            for drive in vm.api.vm_config.get().json()["drives"]
+        }
+        assert "dmb_size_mib" not in drives["block0"]
 
-    # Rescan PCI bus since no hotplug notification mechanism exists yet
-    vm.ssh.check_output("echo 1 > /sys/bus/pci/rescan")
+    time.sleep(PLUG_SLEEP)
 
     # Verify a new virtio-block device entry appeared in lspci
     _, lspci_after, _ = vm.ssh.check_output("lspci -n")
@@ -91,9 +185,12 @@ def test_hotplug_block(uvm_any_with_pci):
         )
 
     # Verify no further devices appeared after the rejected requests
-    vm.ssh.check_output("echo 1 > /sys/bus/pci/rescan")
+    time.sleep(PLUG_SLEEP)
     _, lspci_final, _ = vm.ssh.check_output("lspci -n")
     assert lspci_final == lspci_after
+
+    if not vm.backend.supports_hot_unplug:
+        return
 
     # Unplugging a non-existent device must be rejected
     with pytest.raises(RuntimeError, match="Device not found"):
@@ -103,15 +200,11 @@ def test_hotplug_block(uvm_any_with_pci):
     with pytest.raises(RuntimeError, match="Cannot unplug root device"):
         vm.api.drive.delete("rootfs")
 
-    # No unplug notification mechanism exists yet, so the guest needs to
-    # gracefully prepare for the detach before the host issues the unplug.
-    vm.ssh.check_output("umount /tmp/block0_mnt")
-    vm.ssh.check_output(f"echo 1 > /sys/bus/pci/devices/0000:{bdf}/remove")
-
     # Unplug the block device
     vm.api.drive.delete("block0")
 
     # Verify the device is gone
+    time.sleep(UNPLUG_SLEEP)
     _, lspci_after_unplug, _ = vm.ssh.check_output("lspci -n")
     assert lspci_after_unplug == lspci_before
 
@@ -120,14 +213,20 @@ def test_hotplug_block(uvm_any_with_pci):
         vm.api.drive.delete("block0")
 
 
-def test_hotplug_pmem(uvm_any_with_pci):
+# KVM-only: virtio-pmem has no Nitro Enclave transport.
+@pin_vm_backend(VM_BACKEND_KVM)
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
+@pin_pci(True)
+@pin_cpu_template(ALL_CPU_TEMPLATES)
+@pin_hotplug_ports(2)
+def test_hotplug_pmem(uvm_any):
     """
     Test hotplugging a pmem device after VM start.
     Test that the device appears in lspci and is usable.
     Test that invalid hotplug request are rejected.
     Test hot-unplugging the device.
     """
-    vm = uvm_any_with_pci
+    vm = uvm_any
 
     # Snapshot lspci output before hotplug
     _, lspci_before, _ = vm.ssh.check_output("lspci -n")
@@ -141,8 +240,7 @@ def test_hotplug_pmem(uvm_any_with_pci):
         read_only=False,
     )
 
-    # Rescan PCI bus since no hotplug notification mechanism exists yet
-    vm.ssh.check_output("echo 1 > /sys/bus/pci/rescan")
+    time.sleep(PLUG_SLEEP)
 
     # Verify a new virtio-pmem device entry appeared in lspci
     _, lspci_after, _ = vm.ssh.check_output("lspci -n")
@@ -196,7 +294,7 @@ def test_hotplug_pmem(uvm_any_with_pci):
         )
 
     # Verify no further devices appeared after the rejected requests
-    vm.ssh.check_output("echo 1 > /sys/bus/pci/rescan")
+    time.sleep(PLUG_SLEEP)
     _, lspci_final, _ = vm.ssh.check_output("lspci -n")
     assert lspci_final == lspci_after
 
@@ -204,15 +302,11 @@ def test_hotplug_pmem(uvm_any_with_pci):
     with pytest.raises(RuntimeError, match="Device not found"):
         vm.api.pmem.delete("nonexistent")
 
-    # No unplug notification mechanism exists yet, so the guest needs to
-    # gracefully prepare for the detach before the host issues the unplug.
-    vm.ssh.check_output("umount /tmp/pmem0_mnt")
-    vm.ssh.check_output(f"echo 1 > /sys/bus/pci/devices/0000:{bdf}/remove")
-
     # Unplug the pmem device
     vm.api.pmem.delete("pmem0")
 
     # Verify the device is gone
+    time.sleep(UNPLUG_SLEEP)
     _, lspci_after_unplug, _ = vm.ssh.check_output("lspci -n")
     assert lspci_after_unplug == lspci_before
 
@@ -221,14 +315,18 @@ def test_hotplug_pmem(uvm_any_with_pci):
         vm.api.pmem.delete("pmem0")
 
 
-def test_hotplug_net(uvm_any_with_pci):
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
+@pin_pci(True)
+@pin_cpu_template(ALL_CPU_TEMPLATES)
+@pin_hotplug_ports(2)
+def test_hotplug_net(uvm_any):
     """
     Test hotplugging a net device after VM start.
     Test that the device appears in lspci and is usable.
     Test that invalid hotplug request are rejected.
-    Test hot-unplugging the device.
+    Test hot-unplugging the device, on backends that support it.
     """
-    vm = uvm_any_with_pci
+    vm = uvm_any
 
     # Snapshot lspci output before hotplug
     _, lspci_before, _ = vm.ssh.check_output("lspci -n")
@@ -236,14 +334,36 @@ def test_hotplug_net(uvm_any_with_pci):
     # Hotplug a network device
     iface1 = net_tools.NetIfaceConfig.with_id(1)
     vm.netns.add_tap(iface1.tap_name, ip=f"{iface1.host_ip}/{iface1.netmask_len}")
+    if vm.backend is VM_BACKEND_KVM:
+        with pytest.raises(RuntimeError) as exc_info:
+            vm.api.network.put(
+                iface_id=iface1.dev_name,
+                host_dev_name=iface1.tap_name,
+                guest_mac=iface1.guest_mac,
+                dmb_size_mib=64,
+            )
+        assert exc_info.value.args[2].status_code == HTTPStatus.BAD_REQUEST
+        error = str(exc_info.value.args[0])
+        assert "dmb_size_mib" in error
+        assert iface1.dev_name in error
+        assert iface1.dev_name not in {
+            iface["iface_id"]
+            for iface in vm.api.vm_config.get().json()["network-interfaces"]
+        }
+
     vm.api.network.put(
         iface_id=iface1.dev_name,
         host_dev_name=iface1.tap_name,
         guest_mac=iface1.guest_mac,
     )
+    if vm.backend is VM_BACKEND_KVM:
+        ifaces = {
+            iface["iface_id"]: iface
+            for iface in vm.api.vm_config.get().json()["network-interfaces"]
+        }
+        assert "dmb_size_mib" not in ifaces[iface1.dev_name]
 
-    # Rescan PCI bus since no hotplug notification mechanism exists yet
-    vm.ssh.check_output("echo 1 > /sys/bus/pci/rescan")
+    time.sleep(PLUG_SLEEP)
 
     # Verify a new net device entry appeared in lspci
     _, lspci_after, _ = vm.ssh.check_output("lspci -n")
@@ -303,23 +423,22 @@ def test_hotplug_net(uvm_any_with_pci):
         )
 
     # Verify no further devices appeared after the rejected requests
-    vm.ssh.check_output("echo 1 > /sys/bus/pci/rescan")
+    time.sleep(PLUG_SLEEP)
     _, lspci_final, _ = vm.ssh.check_output("lspci -n")
     assert lspci_final == lspci_after
+
+    if not vm.backend.supports_hot_unplug:
+        return
 
     # Unplugging a non-existent device must be rejected
     with pytest.raises(RuntimeError, match="Device not found"):
         vm.api.network.delete("nonexistent")
 
-    # No unplug notification mechanism exists yet, so the guest needs to
-    # gracefully prepare for the detach before the host issues the unplug.
-    vm.ssh.check_output(f"ip link set {iface_name} down")
-    vm.ssh.check_output(f"echo 1 > /sys/bus/pci/devices/0000:{bdf}/remove")
-
     # Unplug the net device
     vm.api.network.delete(iface1.dev_name)
 
     # Verify the device is gone
+    time.sleep(UNPLUG_SLEEP)
     _, lspci_after_unplug, _ = vm.ssh.check_output("lspci -n")
     assert lspci_after_unplug == lspci_before
 
@@ -328,11 +447,14 @@ def test_hotplug_net(uvm_any_with_pci):
         vm.api.network.delete(iface1.dev_name)
 
 
-def test_unplug_root_pmem(microvm_factory, guest_kernel_acpi, rootfs):
+# KVM-only: virtio-pmem has no Nitro Enclave transport.
+@pin_vm_backend(VM_BACKEND_KVM)
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
+def test_unplug_root_pmem(microvm_factory, vm_backend, guest_kernel, rootfs):
     """
     Unplugging the root pmem device must be rejected.
     """
-    vm = microvm_factory.build(guest_kernel_acpi, rootfs, pci=True)
+    vm = microvm_factory.build(guest_kernel, rootfs, pci=True, backend=vm_backend)
     vm.memory_monitor = None
     vm.monitors = []
     vm.spawn()
@@ -345,12 +467,16 @@ def test_unplug_root_pmem(microvm_factory, guest_kernel_acpi, rootfs):
         vm.api.pmem.delete("pmem_root")
 
 
-def test_hotplug_no_pci(uvm_any_without_pci):
+# KVM-only: pinned to MMIO, and hotplugs virtio-pmem. Enclaves have neither.
+@pin_vm_backend(VM_BACKEND_KVM)
+@pin_pci(False)
+@pin_cpu_template(ALL_CPU_TEMPLATES)
+def test_hotplug_no_pci(uvm_any):
     """
     Hotplugging and unplugging any device type must be rejected when PCI is not
     enabled.
     """
-    vm = uvm_any_without_pci
+    vm = uvm_any
 
     host_file = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "disk"), size=4)
 
@@ -389,11 +515,17 @@ def test_hotplug_no_pci(uvm_any_without_pci):
         vm.api.network.delete("eth0")
 
 
-def test_hotplug_preserved_after_snapshot(uvm_any_with_pci, microvm_factory):
+# KVM-only: snapshot/restore is not available on enclave VMs.
+@pin_vm_backend(VM_BACKEND_KVM)
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
+@pin_pci(True)
+@pin_cpu_template(ALL_CPU_TEMPLATES)
+@pin_hotplug_ports(2)
+def test_hotplug_preserved_after_snapshot(uvm_any, microvm_factory):
     """
     Test that a hotplugged device survives a full snapshot/restore cycle.
     """
-    vm = uvm_any_with_pci
+    vm = uvm_any
 
     # Snapshot lspci output before hotplug
     _, lspci_before, _ = vm.ssh.check_output("lspci -n")
@@ -405,16 +537,16 @@ def test_hotplug_preserved_after_snapshot(uvm_any_with_pci, microvm_factory):
         path_on_host=vm.create_jailed_resource(host_file.path),
         is_root_device=False,
         is_read_only=False,
+        num_queues=1,
     )
     vm.disks["block0"] = host_file.path
+
+    time.sleep(PLUG_SLEEP)
 
     # Take a full snapshot and restore
     snapshot = vm.snapshot_full()
     restored_vm = microvm_factory.build_from_snapshot(snapshot)
     restored_vm.resume()
-
-    # Rescan PCI bus since no hotplug notification mechanism exists yet
-    restored_vm.ssh.check_output("echo 1 > /sys/bus/pci/rescan")
 
     # Verify a new virtio-block device entry appeared in lspci
     _, lspci_after, _ = restored_vm.ssh.check_output("lspci -n")
@@ -438,78 +570,413 @@ def test_hotplug_preserved_after_snapshot(uvm_any_with_pci, microvm_factory):
     assert stdout.strip() == "hotplug_test"
 
 
-def test_hotplug_max_devices(uvm_any_with_pci):
+# KVM-only: snapshotting is not available on enclave VMs.
+@pin_vm_backend(VM_BACKEND_KVM)
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
+@pin_pci(True)
+@pin_hotplug_ports(2)
+def test_unplug_after_snapshot(uvm_any, microvm_factory):
     """
-    Test that hotplugging more devices than available PCI slots is rejected.
+    Test that devices hotplugged before a snapshot can be unplugged after the
+    restore, both gracefully and forcefully.
     """
-    pci_max_slots = 32
-    vm = uvm_any_with_pci
+    vm = uvm_any
 
-    # Count how many PCI slots are already in use
+    _, lspci_before, _ = vm.ssh.check_output("lspci -n")
+    before = set(lspci_before.splitlines())
+
+    file0 = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "block0"), size=4)
+    file1 = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "block1"), size=4)
+    plug_block(vm, "block0", file0)
+    plug_block(vm, "block1", file1)
+    time.sleep(PLUG_SLEEP)
+
+    snapshot = vm.snapshot_full()
+    restored_vm = microvm_factory.build_from_snapshot(snapshot)
+
+    _, lspci_restored, _ = restored_vm.ssh.check_output("lspci -n")
+    assert len(set(lspci_restored.splitlines()) - before) == 2
+
+    # Without force the restored guest has to act on the restored slot state
+    restored_vm.api.drive.delete("block0")
+    assert "block0" in attached_drives(restored_vm)
+
+    time.sleep(UNPLUG_SLEEP)
+    assert "block0" not in attached_drives(restored_vm)
+
+    # With force the device is gone as soon as the call returns
+    restored_vm.api.drive.delete("block1", force=True)
+    assert "block1" not in attached_drives(restored_vm)
+
+    time.sleep(1)
+    _, lspci_final, _ = restored_vm.ssh.check_output("lspci -n")
+    assert set(lspci_final.splitlines()) == before
+
+
+# KVM-only: snapshotting is not available on enclave VMs.
+@pin_vm_backend(VM_BACKEND_KVM)
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
+@pin_pci(True)
+@pin_hotplug_ports(2)
+def test_pending_plug_completes_after_restore(uvm_any, microvm_factory):
+    """
+    Test that a hot-plug which is still pending when the snapshot is taken is
+    completed by the restored VM.
+    """
+    vm = uvm_any
+
+    _, lspci_before, _ = vm.ssh.check_output("lspci -n")
+    before = set(lspci_before.splitlines())
+
+    # Snapshot within the window the guest takes to bring the device up
+    host_file = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "block0"), size=4)
+    plug_block(vm, "block0", host_file)
+
+    snapshot = vm.snapshot_full()
+    restored_vm = microvm_factory.build_from_snapshot(snapshot)
+
+    # The restored guest finishes the enumeration
+    time.sleep(PLUG_SLEEP)
+    assert "block0" in attached_drives(restored_vm)
+    _, lspci_restored, _ = restored_vm.ssh.check_output("lspci -n")
+    new_entries = set(lspci_restored.splitlines()) - before
+    assert len(new_entries) == 1
+    entry = new_entries.pop()
+    assert f"{VIRTIO_PCI_VENDOR_ID:04x}:{VIRTIO_PCI_DEVICE_ID_BLOCK:04x}" in entry
+
+
+# KVM-only: snapshotting is not available on enclave VMs.
+@pin_vm_backend(VM_BACKEND_KVM)
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
+@pin_pci(True)
+@pin_hotplug_ports(2)
+def test_pending_unplug_completes_after_restore(uvm_any, microvm_factory):
+    """
+    Test that a graceful unplug which is still pending when the snapshot is
+    taken is completed by the restored VM.
+    """
+    vm = uvm_any
+
+    _, lspci_before, _ = vm.ssh.check_output("lspci -n")
+    before = set(lspci_before.splitlines())
+
+    host_file = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "block0"), size=4)
+    plug_block(vm, "block0", host_file)
+    time.sleep(PLUG_SLEEP)
+
+    # The guest has to have brought the device up before we ask for it back
+    _, lspci_plugged, _ = vm.ssh.check_output("lspci -n")
+    assert len(set(lspci_plugged.splitlines()) - before) == 1
+
+    # Snapshot within the window the guest takes to let the device go
+    vm.api.drive.delete("block0")
+    assert "block0" in attached_drives(vm)
+
+    snapshot = vm.snapshot_full()
+    assert "block0" in attached_drives(vm)
+
+    restored_vm = microvm_factory.build_from_snapshot(snapshot)
+
+    # The restored guest finishes the removal
+    time.sleep(UNPLUG_SLEEP)
+    assert "block0" not in attached_drives(restored_vm)
+    _, lspci_restored, _ = restored_vm.ssh.check_output("lspci -n")
+    assert set(lspci_restored.splitlines()) == before
+
+
+# 32 root bus slots - host bridge, block and net on the primary bus
+HOTPLUG_PORTS = 29
+
+
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
+@pin_pci(True)
+@pin_cpu_template(ALL_CPU_TEMPLATES)
+@pin_hotplug_ports(HOTPLUG_PORTS)
+def test_hotplug_max_devices(uvm_any):
+    """
+    Test that hotplugging past the backend's device ceiling is rejected, and,
+    on backends that support hot-unplug, that the freed slots are reusable.
+
+    The ceiling and the resulting error are backend-specific: KVM runs out of
+    the PCIe root ports reserved for hot-plug, an enclave runs out of NE device
+    slots.
+    """
+    vm = uvm_any
+
+    if vm.backend.is_enclave:
+        free_slots = max_devices(vm) - count_vmm_virtio_devices(vm)
+        expected_error = "NE_ADD_DEVICE"
+    else:
+        free_slots = HOTPLUG_PORTS
+        expected_error = "No PCIe root port is free"
+
     _, lspci_initial, _ = vm.ssh.check_output("lspci -n")
-    used_slots = len(lspci_initial.strip().splitlines())
-    free_slots = pci_max_slots - used_slots
+    initial = set(lspci_initial.strip().splitlines())
+
+    def plug(drive_id):
+        host_file = drive_tools.FilesystemFile(
+            os.path.join(vm.fsfiles, drive_id), size=1
+        )
+        vm.api.drive.put(
+            drive_id=drive_id,
+            path_on_host=vm.create_jailed_resource(host_file.path),
+            is_root_device=False,
+            is_read_only=False,
+        )
+        time.sleep(PLUG_SLEEP)
 
     for i in range(free_slots):
-        host_file = drive_tools.FilesystemFile(
-            os.path.join(vm.fsfiles, f"block{i}"), size=1
-        )
-        vm.api.drive.put(
-            drive_id=f"block{i}",
-            path_on_host=vm.create_jailed_resource(host_file.path),
-            is_root_device=False,
-            is_read_only=False,
-        )
+        plug(f"block{i}")
 
-    # Verify all PCI slots are occupied
-    vm.ssh.check_output("echo 1 > /sys/bus/pci/rescan")
+    # Verify every slot is taken
     _, lspci_full, _ = vm.ssh.check_output("lspci -n")
-    assert len(lspci_full.strip().splitlines()) == pci_max_slots
+    assert len(set(lspci_full.strip().splitlines()) - initial) == free_slots
 
-    # The next hotplug must fail — no PCI slots left
-    host_file = drive_tools.FilesystemFile(
-        os.path.join(vm.fsfiles, "block_overflow"), size=1
-    )
-    with pytest.raises(
-        RuntimeError, match="Could not find an available device slot on the PCI bus"
-    ):
-        vm.api.drive.put(
-            drive_id="block_overflow",
-            path_on_host=vm.create_jailed_resource(host_file.path),
-            is_root_device=False,
-            is_read_only=False,
-        )
+    # The next hotplug must fail - no slot left
+    with pytest.raises(RuntimeError, match=expected_error):
+        plug("block_overflow")
 
-    # Remove the devices from the guest first
-    new_bdfs = [
-        l.split()[0]
-        for l in set(lspci_full.strip().splitlines())
-        - set(lspci_initial.strip().splitlines())
-    ]
-    for bdf in new_bdfs:
-        vm.ssh.check_output(f"echo 1 > /sys/bus/pci/devices/0000:{bdf}/remove")
+    if not vm.backend.supports_hot_unplug:
+        return
 
-    # Then unplug all hotplugged devices via the API
+    # Unplug all hotplugged devices
     for i in range(free_slots):
         vm.api.drive.delete(f"block{i}")
+    time.sleep(10)
 
     # Verify we're back to the initial number of devices
     _, lspci, _ = vm.ssh.check_output("lspci -n")
-    assert len(lspci.strip().splitlines()) == used_slots
+    assert set(lspci.strip().splitlines()) == initial
 
     # Re-plug all devices to verify the slots were truly freed
     for i in range(free_slots):
-        host_file = drive_tools.FilesystemFile(
-            os.path.join(vm.fsfiles, f"block_re{i}"), size=1
-        )
+        plug(f"block_re{i}")
+
+    # Verify every slot is taken again
+    _, lspci, _ = vm.ssh.check_output("lspci -n")
+    assert len(set(lspci.strip().splitlines()) - initial) == free_slots
+
+
+# KVM-only: vhost-user devices are not supported on enclave VMs.
+@pin_vm_backend(VM_BACKEND_KVM)
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
+@pin_pci(True)
+def test_hotplug_vhost_user(microvm_factory, guest_kernel, rootfs, pci_enabled):
+    """A vhost-user block device can be hotplugged to a VM booted with one.
+
+    Booting with a vhost-user drive makes guest memory memfd-backed, which is
+    what the backend of the hotplugged drive maps. The new drive must appear in
+    the guest and hold data through the backend.
+    """
+    vm = microvm_factory.build(
+        guest_kernel, None, pci=pci_enabled, monitor_memory=False
+    )
+    vm.ssh_key = rootfs.with_suffix(".id_rsa")
+    vm.spawn()
+    vm.basic_config(add_root_device=False, pcie_hotplug_ports=1)
+    vm.add_vhost_user_drive("rootfs", rootfs, is_root_device=True, is_read_only=True)
+    vm.add_net_iface()
+    vm.start()
+
+    _, before, _ = vm.ssh.check_output("ls /sys/block")
+    fs = drive_tools.FilesystemFile(size=16)
+    vm.add_vhost_user_drive("scratch", fs.path)
+
+    time.sleep(PLUG_SLEEP)
+    _, after, _ = vm.ssh.check_output("ls /sys/block")
+    new = set(after.split()) - set(before.split())
+    assert len(new) == 1, new
+    dev = f"/dev/{new.pop()}"
+
+    # The rootfs is read-only; /tmp is writable. Remount before reading back so
+    # the data comes from the backend rather than the guest page cache.
+    vm.ssh.check_output(f"mkfs.ext4 {dev}")
+    vm.ssh.check_output(f"mkdir -p /tmp/scratch && mount {dev} /tmp/scratch")
+    vm.ssh.check_output("echo vhost_user_hotplug > /tmp/scratch/probe")
+    vm.ssh.check_output(f"umount /tmp/scratch && mount {dev} /tmp/scratch")
+    assert (
+        vm.ssh.check_output("cat /tmp/scratch/probe").stdout.strip()
+        == "vhost_user_hotplug"
+    )
+    vm.ssh.check_output("umount /tmp/scratch")
+
+
+# KVM-only: vhost-user devices are not supported on enclave VMs.
+@pin_vm_backend(VM_BACKEND_KVM)
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_pci(True)
+def test_hotplug_vhost_user_rejected(uvm_any):
+    """Hotplugging a vhost-user block device is rejected when the backend could
+    not map guest memory.
+
+    Guest memory is memfd-backed only when a vhost-user device is configured
+    before boot. A VM booted without one has anonymous memory, and a VM
+    restored from a snapshot file has a private mapping of a read-only
+    descriptor. The request used to succeed and the device then failed to
+    activate.
+    """
+    vm = uvm_any
+
+    with pytest.raises(RuntimeError) as exc:
         vm.api.drive.put(
-            drive_id=f"block_re{i}",
+            drive_id="vub0",
+            socket="/tmp/nonexistent-vhost-user.sock",
+            is_root_device=False,
+        )
+    assert exc.value.args[2].status_code == HTTPStatus.BAD_REQUEST
+    assert "guest memory that a backend can map shared" in str(exc.value)
+
+
+# KVM-only: hot-unplug is not available on enclave VMs.
+@pin_vm_backend(VM_BACKEND_KVM)
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
+@pin_pci(True)
+@pin_hotplug_ports(2)
+def test_hotplug_force_unplug(uvm_any):
+    """
+    A forced unplug removes the device without waiting for the guest, while a
+    plain one leaves it in place until the guest lets it go.
+    """
+    vm = uvm_any
+
+    def attached():
+        return {drive["drive_id"] for drive in vm.api.vm_config.get().json()["drives"]}
+
+    host_file = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "block0"), size=4)
+
+    def plug(drive_id):
+        vm.api.drive.put(
+            drive_id=drive_id,
             path_on_host=vm.create_jailed_resource(host_file.path),
             is_root_device=False,
             is_read_only=False,
         )
 
-    # Verify all PCI slots are occupied again
-    vm.ssh.check_output("echo 1 > /sys/bus/pci/rescan")
-    _, lspci, _ = vm.ssh.check_output("lspci -n")
-    assert len(lspci.strip().splitlines()) == pci_max_slots
+    _, lspci_before, _ = vm.ssh.check_output("lspci -n")
+    before = set(lspci_before.splitlines())
+
+    plug("block0")
+    time.sleep(PLUG_SLEEP)
+    _, lspci_after, _ = vm.ssh.check_output("lspci -n")
+    assert len(set(lspci_after.splitlines()) - before) == 1
+
+    # Without force the device is still there when the call returns, until
+    # the guest acts on the notification.
+    vm.api.drive.delete("block0")
+    assert "block0" in attached()
+
+    time.sleep(UNPLUG_SLEEP)
+    # The device should be gone by now
+    assert "block0" not in attached()
+    _, lspci_unplugged, _ = vm.ssh.check_output("lspci -n")
+    assert set(lspci_unplugged.splitlines()) == before
+
+    # Plug a new device
+    plug("block1")
+    time.sleep(PLUG_SLEEP)
+    _, lspci_refilled, _ = vm.ssh.check_output("lspci -n")
+    assert len(set(lspci_refilled.splitlines()) - before) == 1
+
+    # With force-detach the device is gone immediately
+    vm.api.drive.delete("block1", force=True)
+    assert "block1" not in attached()
+
+    # Even though Firecracker removes the device immediately it still takes
+    # sometime for the guest to receive the notification and update its view
+    time.sleep(1)
+    _, lspci_forced, _ = vm.ssh.check_output("lspci -n")
+    assert set(lspci_forced.splitlines()) == before
+
+
+# KVM-only: hot-unplug is not available on enclave VMs.
+@pin_vm_backend(VM_BACKEND_KVM)
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
+@pin_pci(True)
+@pin_hotplug_ports(2)
+def test_double_unplug_request(uvm_any):
+    """
+    Test that a second unplug request for a device the guest has not released
+    yet is accepted and does not cancel the removal.
+    """
+    vm = uvm_any
+
+    _, lspci_before, _ = vm.ssh.check_output("lspci -n")
+    before = set(lspci_before.splitlines())
+
+    host_file = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "block0"), size=4)
+    plug_block(vm, "block0", host_file)
+    time.sleep(PLUG_SLEEP)
+
+    # A second Attention Button shouldn't cancel the removal
+    vm.api.drive.delete("block0")
+    vm.api.drive.delete("block0")
+
+    time.sleep(UNPLUG_SLEEP)
+    assert "block0" not in attached_drives(vm)
+    _, lspci_unplugged, _ = vm.ssh.check_output("lspci -n")
+    assert set(lspci_unplugged.splitlines()) == before
+
+    # Once the device is gone it is no longer known
+    with pytest.raises(RuntimeError, match="Device not found"):
+        vm.api.drive.delete("block0")
+
+
+# KVM-only: enclaves have no pause/resume lifecycle.
+@pin_vm_backend(VM_BACKEND_KVM)
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
+@pin_pci(True)
+@pin_hotplug_ports(2)
+def test_hotplug_while_paused(uvm_any):
+    """
+    Test that hotplug and unplug requests issued while the VM is paused take
+    effect once it is resumed.
+    """
+    vm = uvm_any
+
+    _, lspci_before, _ = vm.ssh.check_output("lspci -n")
+    before = set(lspci_before.splitlines())
+
+    host_file = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "block0"), size=4)
+
+    vm.pause()
+    plug_block(vm, "block0", host_file)
+    vm.resume()
+
+    time.sleep(PLUG_SLEEP)
+    _, lspci_after, _ = vm.ssh.check_output("lspci -n")
+    assert len(set(lspci_after.splitlines()) - before) == 1
+
+    vm.pause()
+    vm.api.drive.delete("block0")
+
+    # A paused guest cannot acknowledge the removal
+    time.sleep(UNPLUG_SLEEP)
+    assert "block0" in attached_drives(vm)
+
+    vm.resume()
+
+    time.sleep(UNPLUG_SLEEP)
+    assert "block0" not in attached_drives(vm)
+    _, lspci_unplugged, _ = vm.ssh.check_output("lspci -n")
+    assert set(lspci_unplugged.splitlines()) == before
+
+
+# KVM-only: exercises KVM's reserved PCIe root ports; the NE hypervisor
+# provides an enclave's.
+@pin_vm_backend(VM_BACKEND_KVM)
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
+@pin_pci(True)
+def test_hotplug_without_ports(uvm_any):
+    """
+    With no root ports reserved, hot-plug is rejected and says what to do.
+    """
+    vm = uvm_any
+
+    host_file = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "block0"), size=4)
+    with pytest.raises(RuntimeError, match="No PCIe root port is free"):
+        vm.api.drive.put(
+            drive_id="block0",
+            path_on_host=vm.create_jailed_resource(host_file.path),
+            is_root_device=False,
+            is_read_only=False,
+        )

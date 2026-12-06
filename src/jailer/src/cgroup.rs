@@ -330,10 +330,8 @@ impl CgroupV1 {
         let mut path = controller_path.to_path_buf();
         path.push(parent_cg);
         path.push(id);
-        let mut depth = 0;
-        for _ in parent_cg.components() {
-            depth += 1;
-        }
+        let depth = u16::try_from(parent_cg.components().count())
+            .map_err(|_| JailerError::CgroupParentPathTooDeep(parent_cg.to_path_buf()))?;
 
         Ok(CgroupV1 {
             base: CgroupBase {
@@ -392,13 +390,13 @@ impl CgroupV2 {
         let parent = match path.as_ref().parent() {
             Some(p) => p,
             None => {
-                writeln_special(&cg_subtree_ctrl, format!("+{}", &controller))?;
+                writeln_special(&cg_subtree_ctrl, format!("+{}", controller))?;
                 return Ok(());
             }
         };
 
         Self::write_all_subtree_control(parent, controller)?;
-        writeln_special(&cg_subtree_ctrl, format!("+{}", &controller))
+        writeln_special(&cg_subtree_ctrl, format!("+{}", controller))
     }
 
     // Returns controllers that can be enabled from the cgroup path specified

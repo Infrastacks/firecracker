@@ -25,11 +25,11 @@ function build_unavailable_packages() {
   # msr-tools (x86_64 only)
   if [ "$(uname -m)" == "x86_64" ]; then
     git clone https://github.com/intel/msr-tools.git /tmp/msr-tools
-    cd /tmp/msr-tools
+    pushd /tmp/msr-tools >/dev/null
     CFLAGS="-Wall -O2 -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64"
     gcc $CFLAGS -o /usr/sbin/rdmsr rdmsr.c
     gcc $CFLAGS -o /usr/sbin/wrmsr wrmsr.c
-    cd /
+    popd >/dev/null
     rm -rf /tmp/msr-tools
   fi
 
@@ -78,6 +78,15 @@ rm -f /etc/systemd/system/sysinit.target.wants/systemd-timesyncd.service
 # don't need this
 rm -vf /etc/systemd/system/timers.target.wants/*
 
+# systemd 252.23-14 hard-requires selinux-policy, so the targeted policy is
+# installed and systemd would load it at boot. Loading it costs ~10 MiB of
+# guest kernel memory and ~120 ms of userspace boot. CI guests never ran with
+# a policy before, so keep it unloaded.
+mkdir -p /etc/selinux
+printf 'SELINUX=disabled\nSELINUXTYPE=targeted\n' >/etc/selinux/config
+# With no policy loaded, these would run on every boot.
+systemctl mask selinux-autorelabel-mark.service selinux-check-proper-disable.service
+
 systemctl enable var-lib-systemd.mount
 
 # disable Predictable Network Interface Names to keep ethN names
@@ -87,6 +96,10 @@ ln -s /dev/null /etc/systemd/network/99-default.link
 #### trim image https://wiki.ubuntu.com/ReducingDiskFootprint
 # this does not save much, but oh well
 rm -rf /usr/share/{doc,man,info,locale}
+
+# botocore ships a model for every AWS service (~100 MiB). The only guest
+# user is test_mmds's credential-provider test, which needs none of them.
+find /usr/lib/python3*/*-packages/botocore/data -mindepth 1 -maxdepth 1 -type d -exec rm -r {} +
 
 cat >>/etc/sysctl.conf <<EOF
 # This avoids a SPECTRE vuln
@@ -104,3 +117,9 @@ mkdir -pv $rootfs/var/lib/systemd
 
 # So rpm works
 mkdir -pv $rootfs/var/lib/rpm
+
+# Stamp /etc and /var as up to date so the ConditionNeedsUpdate= units
+# (systemd-hwdb-update, ldconfig, ...) don't run on every boot. The stamps
+# record the mtime of /usr: keep this last, and leave /usr alone afterwards.
+ldconfig
+/usr/lib/systemd/systemd-update-done

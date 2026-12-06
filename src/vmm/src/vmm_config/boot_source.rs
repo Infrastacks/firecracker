@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io;
 
+use linux_loader::cmdline;
 use serde::{Deserialize, Serialize};
 
 /// Default guest kernel command line:
@@ -15,8 +16,17 @@ use serde::{Deserialize, Serialize};
 /// - `i8042.nomux` do not probe i8042 for a multiplexing controller (save boot time);
 /// - `i8042.dumbkbd` do not attempt to control kbd state via the i8042 (save boot time).
 /// - `swiotlb=noforce` disable software bounce buffers (SWIOTLB)
+///
+/// The integration tests build their default command line from a copy of this
+/// one (`BASE_BOOT_ARGS` in tests/framework/kvm.py); keep the two in sync.
 pub const DEFAULT_KERNEL_CMDLINE: &str = "reboot=k panic=1 nomodule 8250.nr_uarts=0 i8042.noaux \
                                           i8042.nomux i8042.dumbkbd swiotlb=noforce";
+
+/// Default kernel command line for enclave VMs.
+///
+/// `initcall_blacklist=i8042_init` skips the i8042 keyboard controller probe
+/// which would otherwise stall for ~500ms on hardware without one.
+pub const DEFAULT_ENCLAVE_KERNEL_CMDLINE: &str = "panic=1 initcall_blacklist=i8042_init";
 
 /// Strongly typed data structure used to configure the boot source of the
 /// microvm.
@@ -56,12 +66,34 @@ pub struct BootSource {
 /// Holds the kernel builder (created and validates based on BootSourceConfig).
 #[derive(Debug)]
 pub struct BootConfig {
-    /// The commandline validated against correctness.
-    pub cmdline: linux_loader::cmdline::Cmdline,
+    /// The commandline, if explicitly provided by the user. `None` means the
+    /// consumer should apply its own default (e.g. [`DEFAULT_KERNEL_CMDLINE`]).
+    pub cmdline: Option<cmdline::Cmdline>,
     /// The descriptor to the kernel file.
     pub kernel_file: File,
     /// The descriptor to the initrd file, if there is one.
     pub initrd_file: Option<File>,
+}
+
+/// Build a [`Cmdline`](cmdline::Cmdline) from a string.
+pub fn build_cmdline(s: &str) -> Result<cmdline::Cmdline, cmdline::Error> {
+    cmdline::Cmdline::try_from(s, crate::arch::CMDLINE_MAX_SIZE)
+}
+
+/// Append the `root=` (and `ro`/`rw`) arguments derived from a root block
+/// device to `cmdline`. Uses `root=PARTUUID=<uuid>` when a partuuid is
+/// available, otherwise `root=/dev/vda`.
+pub fn append_root_device_cmdline(
+    cmdline: &mut cmdline::Cmdline,
+    partuuid: Option<&str>,
+    read_only: bool,
+) -> Result<(), cmdline::Error> {
+    match partuuid {
+        Some(uuid) => cmdline.insert_str(format!("root=PARTUUID={uuid}"))?,
+        None => cmdline.insert_str("root=/dev/vda")?,
+    }
+    cmdline.insert_str(if read_only { "ro" } else { "rw" })?;
+    Ok(())
 }
 
 impl BootConfig {
@@ -78,13 +110,12 @@ impl BootConfig {
             None => None,
         };
 
-        let cmdline_str = match cfg.boot_args.as_ref() {
-            None => DEFAULT_KERNEL_CMDLINE,
-            Some(str) => str.as_str(),
+        let cmdline = match cfg.boot_args.as_ref() {
+            None => None,
+            Some(s) => {
+                Some(build_cmdline(s).map_err(|err| InvalidKernelCommandLine(err.to_string()))?)
+            }
         };
-        let cmdline =
-            linux_loader::cmdline::Cmdline::try_from(cmdline_str, crate::arch::CMDLINE_MAX_SIZE)
-                .map_err(|err| InvalidKernelCommandLine(err.to_string()))?;
 
         Ok(BootConfig {
             cmdline,
@@ -114,10 +145,7 @@ pub(crate) mod tests {
 
         let boot_cfg = BootConfig::new(&boot_src_cfg).unwrap();
         assert!(boot_cfg.initrd_file.is_none());
-        assert_eq!(
-            boot_cfg.cmdline.as_cstring().unwrap().as_bytes_with_nul(),
-            [DEFAULT_KERNEL_CMDLINE.as_bytes(), b"\0"].concat()
-        );
+        assert!(boot_cfg.cmdline.is_none());
     }
 
     #[test]

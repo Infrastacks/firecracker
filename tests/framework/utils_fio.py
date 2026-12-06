@@ -55,6 +55,7 @@ def build_cmd(
     runtime: int | None = DEFAULT_RUNTIME_SEC,
     warmup_time: int | None = DEFAULT_WARMUP_SEC,
     write_logs: bool = True,
+    readonly: bool = False,
 ) -> str:
     """Build fio cmd"""
 
@@ -69,12 +70,10 @@ def build_cmd(
 
     cmd = cmd.with_arg(f"--bs={block_size}")
 
-    if runtime and warmup_time:
-        cmd = (
-            cmd.with_arg("--time_based=1")
-            .with_arg(f"--runtime={runtime}")
-            .with_arg(f"--ramp_time={warmup_time}")
-        )
+    if runtime:
+        cmd = cmd.with_arg("--time_based=1").with_arg(f"--runtime={runtime}")
+    if warmup_time:
+        cmd = cmd.with_arg(f"--ramp_time={warmup_time}")
 
     cmd = (
         cmd.with_arg(f"--rw={mode.value}")
@@ -99,6 +98,9 @@ def build_cmd(
         # Latency measurements only make sence for psync engine
         if io_engine == Engine.PSYNC:
             cmd = cmd.with_arg(f"--write_lat_log={mode}")
+
+    if readonly:
+        cmd = cmd.with_arg("--readonly")
 
     return cmd.build()
 
